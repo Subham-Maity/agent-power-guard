@@ -73,7 +73,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
         s.config_dirty |= toggle_setting(
             ui,
             "Turn the screen off first",
-            "Also sets the screen timer of Windows. Your old value comes back when the app is off.",
+            "Also sets the screen timer of the system. Your old value comes back when the app is off.",
             &mut c.cond8_monitor_timeout_enabled,
         );
         if c.cond8_monitor_timeout_enabled {
@@ -198,7 +198,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
                 ui.label(heavy(&w.time_str, 14.0).color(t.text));
                 ui.label(egui::RichText::new("every day").color(t.mute));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").clicked() {
+                    if small(ui, "Remove").clicked() {
                         remove = Some(w.id.clone());
                     }
                 });

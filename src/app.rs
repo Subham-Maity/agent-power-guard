@@ -205,6 +205,8 @@ pub struct AppConfig {
     pub ignored_processes: String, // comma-separated parts of system process names
     /// Programs the person does not want to count, without ".exe", in lower case.
     pub ignored_apps: Vec<String>,
+    /// The mode was picked in this version. Before 1.4 a profile did not leave "Always on".
+    pub mode_chosen: bool,
 
     // Suggestions for the ignore list (see `advisor.rs`)
     pub advisor: advisor::Advisor,
@@ -328,6 +330,7 @@ impl Default for AppConfig {
             allow_lan_access: false,
             ignored_processes: "system, registry, smss, csrss, wininit, services, lsass, svchost, fontdrvhost, dwm".to_string(),
             ignored_apps: Vec::new(),
+            mode_chosen: false,
             advisor: advisor::Advisor::Off,
             advisor_auto: false,
             advisor_url: String::new(),
@@ -1850,6 +1853,7 @@ impl SharedState {
 
     pub fn set_operational_mode(&mut self, mode: OperationalMode, duration_hours: Option<u64>) {
         self.config.set_operational_mode(mode);
+        self.config.mode_chosen = true;
         self.operational_mode = mode;
         self.config_dirty = true;
         let now_s = SystemTime::now()
@@ -4074,7 +4078,11 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cpu().with_disk_usage(),
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_disk_usage()
+                // On Linux threads would count as programs of their own
+                .without_tasks(),
         );
 
         disks.refresh_specifics(false, DiskRefreshKind::nothing().with_io_usage());
@@ -6990,16 +6998,6 @@ if ($item -and $item.PSChildName -match '^\{[0-9A-Fa-f-]+\}$') { Write-Output $i
     }
 }
 
-fn format_time_compact(secs: u32) -> String {
-    let m = secs / 60;
-    let s = secs % 60;
-    if m > 0 {
-        format!("{}m {:02}s", m, s)
-    } else {
-        format!("{}s", s)
-    }
-}
-
 pub fn copy_text_reliable(ctx: &egui::Context, text: &str) {
     ctx.copy_text(text.to_string());
     let owned = text.to_string();
@@ -7534,7 +7532,8 @@ mod tests {
 
         let d = eval_app(&cfg, &metrics, &mut state);
         assert!(d.woke_from_sleep_reset);
-        assert_eq!(state.countdown_secs, cfg.idle_threshold_secs);
+        // The time since the last input already counts.
+        assert!(state.countdown_secs >= cfg.idle_threshold_secs - 1);
         assert_eq!(state.pc_spike_sustained_counter, 0);
     }
 

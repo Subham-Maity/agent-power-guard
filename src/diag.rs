@@ -1745,15 +1745,6 @@ mod win_input_shield {
     }
 
     #[repr(C)]
-    pub struct MSLLHOOKSTRUCT {
-        pub pt: POINT,
-        pub mouse_data: u32,
-        pub flags: u32,
-        pub time: u32,
-        pub dw_extra_info: usize,
-    }
-
-    #[repr(C)]
     pub struct KBDLLHOOKSTRUCT {
         pub vk_code: u32,
         pub scan_code: u32,
@@ -1797,8 +1788,6 @@ mod win_input_shield {
         pub fn TranslateMessage(lpmsg: *const MSG) -> BOOL;
         pub fn DispatchMessageW(lpmsg: *const MSG) -> isize;
         pub fn PostThreadMessageW(id_thread: u32, msg: u32, wparam: usize, lparam: isize) -> BOOL;
-        pub fn WindowFromPoint(point: POINT) -> HWND;
-        pub fn GetWindowThreadProcessId(hwnd: HWND, lpdwprocessid: *mut u32) -> u32;
         pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
         pub fn ClipCursor(lpRect: *const RECT) -> BOOL;
     }
@@ -1868,6 +1857,7 @@ mod win_input_shield {
 
 /// Hands-Off Input Shield: Safely intercepts and swallows external mouse and keyboard inputs during the diagnostic test,
 /// protecting sleep countdowns from accidental table bumps while allowing emergency release (3x ESC, in-app buttons, or timeout).
+#[cfg_attr(windows, allow(dead_code))]
 pub struct InputShield {
     active: Arc<AtomicBool>,
     nudges_filtered: Arc<std::sync::atomic::AtomicU32>,

@@ -472,6 +472,21 @@ impl AgentPowerGuardApp {
 
     /// Things that need an answer, above every page.
     fn notices(&mut self, ui: &mut egui::Ui, s: &mut SharedState) {
+        if s.operational_mode == OperationalMode::BestPerformance && !s.config.mode_chosen {
+            notice(
+                ui,
+                "Always on is active, so nothing turns off. Is that what you want?",
+                |ui| {
+                    if button(ui, "Switch to Automatic", Kind::Primary).clicked() {
+                        s.set_operational_mode(OperationalMode::SmartGuard, None);
+                    }
+                    if button(ui, "Keep it on", Kind::Normal).clicked() {
+                        s.config.mode_chosen = true;
+                        s.config_dirty = true;
+                    }
+                },
+            );
+        }
         if s.grace_active {
             notice(
                 ui,
@@ -581,7 +596,7 @@ impl AgentPowerGuardApp {
 
         if let Some((text, since)) = s.toast_message.clone() {
             if since.elapsed() < Duration::from_secs(5) {
-                egui::Area::new(egui::Id::new("toast"))
+                egui::Area::new(egui::Id::unique("toast"))
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-22.0, -18.0))
                     .order(egui::Order::Foreground)
                     .interactable(false)

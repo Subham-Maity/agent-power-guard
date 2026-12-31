@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 const OFF: u8 = 0;
+#[cfg(windows)]
 const ON: u8 = 1;
 const UNKNOWN: u8 = 255;
 

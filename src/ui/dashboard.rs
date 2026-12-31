@@ -95,8 +95,7 @@ fn now(ui: &mut egui::Ui, s: &mut SharedState) {
                     ui.label(egui::RichText::new(since).size(12.5).color(t.mute));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(target) = &b.ignore_target {
-                            if ui
-                                .small_button("Ignore")
+                            if small(ui, "Ignore")
                                 .on_hover_text(format!(
                                     "{} will never keep the PC awake again",
                                     jobs::friendly_name(target)
@@ -106,15 +105,15 @@ fn now(ui: &mut egui::Ui, s: &mut SharedState) {
                                 s.ignore_app(target);
                             }
                         }
-                        if b.name == "Agent Lease" && ui.small_button("End").clicked() {
+                        if b.name == "Agent Lease" && small(ui, "End").clicked() {
                             s.agent_lease_until = None;
                             s.agent_lease_reason.clear();
                             s.agent_lease_pid = None;
                         }
-                        if b.name == "Paused" && ui.small_button("End").clicked() {
+                        if b.name == "Paused" && small(ui, "End").clicked() {
                             s.postponed_until = None;
                         }
-                        if b.name == "Keep awake" && ui.small_button("End").clicked() {
+                        if b.name == "Keep awake" && small(ui, "End").clicked() {
                             s.config.stay_awake_until_epoch_secs = None;
                             s.config_dirty = true;
                         }
@@ -306,7 +305,7 @@ fn programs(ui: &mut egui::Ui, s: &mut SharedState) {
                                 .size(12.5)
                                 .color(t.mute),
                         );
-                    } else if ui.small_button("Ignore").clicked() {
+                    } else if small(ui, "Ignore").clicked() {
                         s.ignore_app(&process);
                     }
                     ui.label(egui::RichText::new(format!("{:.1}%", cpu)).color(t.soft));

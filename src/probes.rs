@@ -183,6 +183,7 @@ impl Drop for WakeLockController {
 // ============================================================================
 
 #[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct WakeEventTracker {
     last_auto_resume_epoch: AtomicU64,
     last_user_resume_epoch: AtomicU64,

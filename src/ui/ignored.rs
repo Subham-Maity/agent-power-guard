@@ -39,7 +39,7 @@ fn list(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
                 ui.label(heavy(jobs::friendly_name(app), 14.0).color(t.text));
                 ui.label(egui::RichText::new(app).size(12.0).color(t.mute));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").clicked() {
+                    if small(ui, "Remove").clicked() {
                         remove = Some(app.clone());
                     }
                 });

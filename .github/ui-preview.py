@@ -42,7 +42,7 @@ for i in range(40):
     energy.append({
         "id": i, "timestamp": NOW - 86400 * 12 + i * 26000, "event_type": "sleep" if sleep else "monitor_off",
         "start_time": "", "duration_secs": secs, "active_watts": 150.0, "idle_watts": 3.0,
-        "watts_saved_avg": 147.0, "kwh_saved": kwh, "cost_saved": kwh * 9,
+        "watts_saved_avg": 147.0, "kwh_saved": kwh, "cost_saved": kwh * 0.15,
     })
 (DATA / "energy_history.json").write_text(json.dumps(energy))
 (pathlib.Path.home() / ".claude").mkdir(exist_ok=True)
@@ -57,12 +57,17 @@ def shoot(job):
     shutil.copytree(DATA, folder)
     (folder / "config.json").write_text(json.dumps(config | {"web_server_port": 50000 + number}))
     env = os.environ | {"XDG_CONFIG_HOME": str(home), "DISPLAY": f":{50 + number}"}
-    screen = subprocess.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1120x900x24"], stderr=subprocess.DEVNULL)
+    screen = subprocess.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1120x1900x24"], stderr=subprocess.DEVNULL)
     time.sleep(1)
     with open(OUT / f"{name}.log", "w") as log:
         app = subprocess.Popen([APP, "--page", page], stdout=log, stderr=log, env=env)
         time.sleep(secs)
-        subprocess.run(["import", "-window", "root", str(OUT / f"{name}.png")], check=False, env=env)
+        picture = ["import", "-window", "root"]
+        subprocess.run([*picture, "-crop", "1120x760+0+0", "+repage", str(OUT / f"{name}.png")], check=False, env=env)
+        # Once more in a tall window, to see the whole page
+        subprocess.run(["xdotool", "search", "--name", "Power Guard", "windowsize", "1120", "1900"], check=False, env=env)
+        time.sleep(3)
+        subprocess.run([*picture, str(OUT / f"{name}-full.png")], check=False, env=env)
         ended = app.poll()
         app.kill()
         app.wait()

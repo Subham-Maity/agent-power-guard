@@ -276,7 +276,9 @@ fn about_file(process: &str) -> (String, String) {
         sys.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::All,
             true,
-            sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
+            sysinfo::ProcessRefreshKind::nothing()
+                .with_exe(sysinfo::UpdateKind::Always)
+                .without_tasks(),
         );
         sys.processes()
             .values()

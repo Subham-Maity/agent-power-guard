@@ -86,6 +86,17 @@ pub fn button(ui: &mut Ui, text: &str, kind: Kind) -> Response {
     )
 }
 
+/// A lower button for the end of a row.
+pub fn small(ui: &mut Ui, text: &str) -> Response {
+    let t = pal(ui);
+    ui.add(
+        egui::Button::new(heavy(text, 12.5).color(t.text))
+            .fill(t.raised)
+            .stroke(Stroke::new(1.0, t.line))
+            .min_size(vec2(0.0, 26.0)),
+    )
+}
+
 /// A square button with only an icon. The text appears when pointing at it.
 pub fn icon_only(ui: &mut Ui, icon: UiIcon, what: &str) -> Response {
     let t = pal(ui);
@@ -166,27 +177,44 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, what: &str) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// One setting: what it is on the left, the control on the right.
+/// One setting: what it is on the left, the control on the right, both on the same middle line.
 pub fn setting(ui: &mut Ui, title: &str, about: &str, control: impl FnOnce(&mut Ui)) {
     let t = pal(ui);
     let width = ui.available_width();
     let right = (width * 0.45).clamp(60.0, 330.0);
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(
-            vec2(width - right - 12.0, 0.0),
-            Layout::top_down(Align::LEFT),
-            |ui| {
-                ui.set_width(width - right - 12.0);
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(title).size(14.0).color(t.text));
-                if !about.is_empty() {
-                    ui.label(RichText::new(about).size(12.5).color(t.mute));
-                }
-            },
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
-    });
-    ui.add_space(4.0);
+    let left = width - right - 12.0;
+    let tall = |text: &str, size: f32| {
+        ui.painter()
+            .layout(text.into(), FontId::proportional(size), t.text, left)
+            .size()
+            .y
+    };
+    let mut text_h = tall(title, 14.0);
+    if !about.is_empty() {
+        text_h += 2.0 + tall(about, 12.5);
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(width, text_h.max(32.0) + 8.0), Sense::hover());
+    let text = Rect::from_min_size(
+        egui::pos2(rect.left(), rect.center().y - text_h / 2.0),
+        vec2(left, text_h),
+    );
+    let mut words = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(text)
+            .layout(Layout::top_down(Align::LEFT)),
+    );
+    words.spacing_mut().item_spacing.y = 2.0;
+    words.label(RichText::new(title).size(14.0).color(t.text));
+    if !about.is_empty() {
+        words.label(RichText::new(about).size(12.5).color(t.mute));
+    }
+    let side = Rect::from_min_max(egui::pos2(rect.right() - right, rect.top()), rect.max);
+    let mut tools = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(side)
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    control(&mut tools);
 }
 
 pub fn toggle_setting(ui: &mut Ui, title: &str, about: &str, on: &mut bool) -> bool {
@@ -232,7 +260,7 @@ pub fn choice(ui: &mut Ui, title: &str, about: &str, selected: bool, width: f32)
         t.mute,
         width - 2.0 * pad,
     );
-    let height = (head.size().y + body.size().y + 26.0).max(66.0);
+    let height = (head.size().y + body.size().y + 26.0).max(80.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     ui.painter().rect(
         rect,
@@ -269,7 +297,12 @@ pub fn stat(ui: &mut Ui, label: &str, value: &str, note: &str) {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.label(RichText::new(label).size(12.5).color(t.mute));
-        ui.add(egui::Label::new(heavy(value, 21.0).color(t.text)).truncate())
+        let size = if value.chars().count() > 16 {
+            15.0
+        } else {
+            21.0
+        };
+        ui.add(egui::Label::new(heavy(value, size).color(t.text)).truncate())
             .on_hover_text(value);
         ui.add(egui::Label::new(RichText::new(note).size(12.0).color(t.mute)).truncate());
     });

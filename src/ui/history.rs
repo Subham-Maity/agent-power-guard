@@ -91,24 +91,8 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
             card_title(ui, "Latest");
             for r in list.iter().rev().take(60) {
                 ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [130.0, 20.0],
-                        egui::Label::new(
-                            egui::RichText::new(format_epoch_local(r.start_epoch_secs))
-                                .size(12.5)
-                                .color(t.mute),
-                        )
-                        .halign(egui::Align::LEFT),
-                    );
-                    ui.add_sized(
-                        [70.0, 20.0],
-                        egui::Label::new(
-                            egui::RichText::new(format_human_duration(r.duration_secs))
-                                .size(12.5)
-                                .color(t.soft),
-                        )
-                        .halign(egui::Align::LEFT),
-                    );
+                    cell(ui, 130.0, format_epoch_local(r.start_epoch_secs), t.mute);
+                    cell(ui, 70.0, format_human_duration(r.duration_secs), t.soft);
                     let more = r.all_blockers.len().saturating_sub(1);
                     let label = ui.label(egui::RichText::new(&r.primary_blocker).color(t.text));
                     if more > 0 {
@@ -157,4 +141,15 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
             }
         });
     });
+}
+
+fn cell(ui: &mut egui::Ui, width: f32, text: String, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
+    ui.painter().text(
+        rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(12.5),
+        color,
+    );
 }

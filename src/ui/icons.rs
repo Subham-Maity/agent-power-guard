@@ -8,7 +8,6 @@ pub enum UiIcon {
     Pause,
     Bolt,
     Info,
-    Sleep,
     Clock,
     Sliders,
     Tray,
@@ -20,13 +19,8 @@ pub enum UiIcon {
     Globe,
     Search,
     Copy,
-    Folder,
-    Trash,
     Download,
     Check,
-    Warning,
-    Lock,
-    Battery,
     Cpu,
     Refresh,
     Activity,
@@ -81,13 +75,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color3
             painter.circle_stroke(rect.center(), w * 0.40, st);
             painter.circle_filled(p(0.50, 0.30), 1.1, color);
             painter.line_segment([p(0.50, 0.44), p(0.50, 0.72)], st);
-        }
-        UiIcon::Sleep => {
-            // Crescent moon + Z
-            painter.circle_stroke(rect.center(), w * 0.38, st);
-            painter.line_segment([p(0.36, 0.36), p(0.64, 0.36)], st);
-            painter.line_segment([p(0.64, 0.36), p(0.36, 0.64)], st);
-            painter.line_segment([p(0.36, 0.64), p(0.64, 0.64)], st);
         }
         UiIcon::Clock => {
             painter.circle_stroke(rect.center(), w * 0.40, st);
@@ -209,29 +196,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color3
             painter.line_segment([p(0.20, 0.34), p(0.20, 0.82)], st);
             painter.line_segment([p(0.20, 0.82), p(0.68, 0.82)], st);
         }
-        UiIcon::Folder => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.14, 0.28), p(0.86, 0.80)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment([p(0.16, 0.28), p(0.24, 0.18)], st);
-            painter.line_segment([p(0.24, 0.18), p(0.48, 0.18)], st);
-            painter.line_segment([p(0.48, 0.18), p(0.56, 0.28)], st);
-        }
-        UiIcon::Trash => {
-            painter.line_segment([p(0.20, 0.26), p(0.80, 0.26)], st);
-            painter.line_segment([p(0.38, 0.16), p(0.62, 0.16)], st);
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.26, 0.28), p(0.74, 0.84)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment([p(0.42, 0.42), p(0.42, 0.72)], st);
-            painter.line_segment([p(0.58, 0.42), p(0.58, 0.72)], st);
-        }
         UiIcon::Download => {
             painter.line_segment([p(0.50, 0.14), p(0.50, 0.64)], st);
             painter.line_segment([p(0.32, 0.48), p(0.50, 0.66)], st);
@@ -241,42 +205,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color3
         UiIcon::Check => {
             painter.line_segment([p(0.18, 0.54), p(0.42, 0.76)], st);
             painter.line_segment([p(0.42, 0.76), p(0.84, 0.26)], st);
-        }
-        UiIcon::Warning => {
-            painter.line_segment([p(0.50, 0.14), p(0.86, 0.82)], st);
-            painter.line_segment([p(0.86, 0.82), p(0.14, 0.82)], st);
-            painter.line_segment([p(0.14, 0.82), p(0.50, 0.14)], st);
-            painter.line_segment([p(0.50, 0.38), p(0.50, 0.58)], st);
-            painter.circle_filled(p(0.50, 0.70), 1.1, color);
-        }
-        UiIcon::Lock => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.22, 0.46), p(0.78, 0.86)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment([p(0.34, 0.46), p(0.34, 0.28)], st);
-            painter.line_segment([p(0.34, 0.28), p(0.66, 0.28)], st);
-            painter.line_segment([p(0.66, 0.28), p(0.66, 0.46)], st);
-        }
-        UiIcon::Battery => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.14, 0.28), p(0.80, 0.72)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_max(p(0.80, 0.40), p(0.88, 0.60)),
-                1.0,
-                color,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_max(p(0.22, 0.36), p(0.60, 0.64)),
-                1.0,
-                color,
-            );
         }
         UiIcon::Cpu => {
             painter.rect_stroke(

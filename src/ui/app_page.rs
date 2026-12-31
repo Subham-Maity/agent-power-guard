@@ -86,8 +86,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, state: &Arc<Mutex<SharedStat
                         );
                         if r.tag.trim_start_matches('v') == version {
                             ui.label(egui::RichText::new("installed").size(12.0).color(t.good));
-                        } else if !s.update_download_in_progress
-                            && ui.small_button("Download").clicked()
+                        } else if !s.update_download_in_progress && small(ui, "Download").clicked()
                         {
                             wanted = Some(r.tag.clone());
                         }
