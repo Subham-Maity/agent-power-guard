@@ -1,3 +1,4 @@
+use crate::jobs::friendly_name;
 use crate::signal::{MicSignalState, ProbeHealth};
 
 /// Top-level user operational mode (§6).
@@ -15,9 +16,9 @@ pub enum OperationalMode {
 impl OperationalMode {
     pub fn name(self) -> &'static str {
         match self {
-            OperationalMode::SmartGuard => "Smart Guard",
-            OperationalMode::GuardOff => "Guard Off",
-            OperationalMode::BestPerformance => "Best Performance",
+            OperationalMode::SmartGuard => "Automatic",
+            OperationalMode::GuardOff => "Off",
+            OperationalMode::BestPerformance => "Always on",
         }
     }
 
@@ -31,21 +32,23 @@ impl OperationalMode {
 
     pub fn status_note(self) -> &'static str {
         match self {
-            OperationalMode::SmartGuard => "Active: watchdog manages display-off and sleep.",
+            OperationalMode::SmartGuard => {
+                "The screen turns off and the PC sleeps when you are away and nothing is running."
+            }
             OperationalMode::GuardOff => {
-                "Paused: watchdog is off. Your normal OS power settings apply."
+                "Not doing anything. Your normal system power settings apply."
             }
             OperationalMode::BestPerformance => {
-                "Locked awake: sleep and display-off are disabled until you turn this off."
+                "The screen and the PC stay on until you change this."
             }
         }
     }
 
     pub fn from_api_str(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
-            "smart" | "smart_guard" | "smartguard" | "on" => Some(Self::SmartGuard),
+            "smart" | "smart_guard" | "smartguard" | "on" | "automatic" => Some(Self::SmartGuard),
             "off" | "guard_off" | "guardoff" | "paused" => Some(Self::GuardOff),
-            "best" | "best_performance" | "bestperformance" | "never_sleep" => {
+            "best" | "best_performance" | "bestperformance" | "never_sleep" | "always_on" => {
                 Some(Self::BestPerformance)
             }
             _ => None,
@@ -92,20 +95,14 @@ impl UserIntent {
 
     pub fn display_label(&self) -> String {
         match self {
-            UserIntent::BestPerformance => "Best Performance (Locked Awake)".to_string(),
-            UserIntent::GuardOff => "Guard Off (OS Power Plan)".to_string(),
-            UserIntent::ExplicitHold { reason } => format!("Explicit Hold ({})", reason),
-            UserIntent::MeetingLive { app } => format!("Meeting / Call Live ({})", app),
-            UserIntent::PassiveMedia { app, locked } => {
-                if *locked {
-                    format!("Passive Media Locked ({})", app)
-                } else {
-                    format!("Passive Media Detected ({})", app)
-                }
-            }
-            UserIntent::ActiveWork { summary } => format!("Active Work ({})", summary),
-            UserIntent::HumanActive => "Human Input Active".to_string(),
-            UserIntent::IdleReady => "Idle & Ready".to_string(),
+            UserIntent::BestPerformance => "Always on".to_string(),
+            UserIntent::GuardOff => "Off".to_string(),
+            UserIntent::ExplicitHold { reason } => format!("On hold: {}", reason),
+            UserIntent::MeetingLive { app } => format!("In a call ({})", friendly_name(app)),
+            UserIntent::PassiveMedia { app, .. } => format!("Playing ({})", friendly_name(app)),
+            UserIntent::ActiveWork { summary } => format!("Working: {}", summary),
+            UserIntent::HumanActive => "You're using the PC".to_string(),
+            UserIntent::IdleReady => "Nothing is running".to_string(),
         }
     }
 }
@@ -198,6 +195,16 @@ pub fn is_video_app(name: &str) -> bool {
         .any(|v| lower.contains(v))
 }
 
+/// Shows slides without making a sound, and releases the screen when the show ends.
+pub fn is_presentation_app(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    [
+        "powerpnt", "soffice", "simpress", "keynote", "zoom", "ms-teams", "webex", "mstsc",
+    ]
+    .iter()
+    .any(|v| lower.contains(v))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PowerRequestOwner {
     pub category: String,    // "DISPLAY", "SYSTEM", "AWAYMODE"
@@ -219,6 +226,8 @@ pub struct MediaSessionSnapshot {
     pub render_active: bool,
     pub render_peak: f32,
     pub render_app: String,
+    /// Every program that can be heard right now.
+    pub audible_apps: Vec<String>,
     pub monitor_speaker_active: bool,
     pub browser_audio_active: bool,
     pub smtc_playing: bool,
@@ -286,6 +295,125 @@ pub struct BlockerInfo {
     pub ignore_kind: Option<String>,
 }
 
+impl BlockerInfo {
+    /// One sentence for the history, without numbers so that equal reasons add up.
+    pub fn past_text(&self) -> String {
+        match (self.condition, self.name.as_str()) {
+            (2, _) | (0, "Agent Lease") => {
+                format!(
+                    "{} was working",
+                    self.who.split(" [PID").next().unwrap_or("")
+                )
+            }
+            (3, _) => format!("{} was downloading", self.who),
+            (4, _) if self.ignore_target.is_some() => {
+                format!("The processor was busy, mostly {}", self.who)
+            }
+            (4, _) => "The processor was busy".to_string(),
+            (5, _) => format!("{} was reading or writing files", self.who),
+            (6, _) => "Something was using the network".to_string(),
+            (9, _) => format!("{} was showing a video", self.who),
+            (11, "Call") => format!("You were in a call ({})", friendly_name(&self.who)),
+            (11, _) => format!("{} was recording", friendly_name(&self.who)),
+            (0, "Keep awake") => "You asked to keep the PC awake".to_string(),
+            (0, "Paused") => "You paused sleep".to_string(),
+            (0, "Playing") => format!("{} was playing", self.who),
+            _ => format!("{}: {}", self.name, self.who),
+        }
+    }
+}
+
+/// Turns a reason written by an older version into the current wording. `None` for entries that
+/// only say that someone was using the PC.
+pub fn modern_reason(old: &str) -> Option<String> {
+    let inside = |s: &str| -> String {
+        s.split_once('(')
+            .map(|(_, r)| r.split([')', ',']).next().unwrap_or("").trim().to_string())
+            .unwrap_or_default()
+    };
+    if old.starts_with("Human Idle") || old.starts_with("Human Activity") {
+        return None;
+    }
+    if old.starts_with("Agent CPU") {
+        let who = inside(old);
+        let who = who.split(" at ").next().unwrap_or("").trim();
+        return Some(format!("{} was working", friendly_name(who)));
+    }
+    if old.starts_with("Active Download") {
+        let who = inside(old);
+        let who = who.split(" at ").next().unwrap_or("").trim();
+        return Some(format!("{} was downloading", friendly_name(who)));
+    }
+    if old.starts_with("Whole-PC CPU") {
+        return Some("The processor was busy".to_string());
+    }
+    if let Some(rest) = old.strip_prefix("Blocked by disk I/O: ") {
+        // "Resolve.exe 12.0 MB/s (Disk 14.0 MB/s)"
+        let who = rest
+            .split_whitespace()
+            .take_while(|w| !w.starts_with(|c: char| c.is_ascii_digit()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let who = if who.is_empty() || who == "Physical Disk" {
+            "A program".to_string()
+        } else {
+            friendly_name(&who)
+        };
+        return Some(format!("{} was reading or writing files", who));
+    }
+    if old.starts_with("Whole-PC Network") {
+        return Some("Something was using the network".to_string());
+    }
+    if old.starts_with("Watched GPU") {
+        return Some("The graphics card was in use (no longer counts)".to_string());
+    }
+    if old.starts_with("Power Request") {
+        let who = inside(old);
+        let who = who.trim_start_matches("DISPLAY:").trim();
+        return Some(format!("{} was showing a video", friendly_name(who)));
+    }
+    if old.starts_with("Passive Media") {
+        return Some(format!("{} was playing", friendly_name(&inside(old))));
+    }
+    if old.starts_with("Mic/Cam In Use") || old.starts_with("Meeting Audio Active") {
+        return Some(format!(
+            "You were in a call ({})",
+            friendly_name(&inside(old))
+        ));
+    }
+    if old.starts_with("Scheduled Stay-Awake") {
+        return Some("You asked to keep the PC awake".to_string());
+    }
+    if old.starts_with("Postponed") {
+        return Some("You paused sleep".to_string());
+    }
+    if let Some(rest) = old.strip_prefix("Agent Lease: \"") {
+        return Some(format!(
+            "{} was working",
+            rest.split('"').next().unwrap_or("An agent")
+        ));
+    }
+    Some(old.to_string())
+}
+
+/// The program and the check in a reason written by an older version.
+pub fn old_program(old: &str) -> Option<(String, &'static str)> {
+    let (rest, how) = if let Some(r) = old.strip_prefix("Agent CPU (") {
+        (r, "Job running")
+    } else if let Some(r) = old.strip_prefix("Active Download (") {
+        (r, "Download")
+    } else if let Some(r) = old.strip_prefix("Power Request (DISPLAY: ") {
+        (r, "Video")
+    } else if let Some(r) = old.strip_prefix("Blocked by disk I/O: ") {
+        (r, "Disk busy")
+    } else {
+        return None;
+    };
+    let lower = rest.to_lowercase();
+    let end = lower.find(".exe").map(|i| i + 4)?;
+    rest.get(..end).map(|name| (name.to_string(), how))
+}
+
 /// Structured Guide Section shared across in-app `(i)` modal, web dashboard, and documentation (§6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuideSection {
@@ -296,50 +424,49 @@ pub struct GuideSection {
 pub fn get_info_guide_sections() -> Vec<GuideSection> {
     vec![
         GuideSection {
-            title: "1. Three Power Modes",
-            body: "Smart Guard manages Stage 1 (monitor off) and Stage 2 (deep sleep) using all 11 intent-aware checks.\n\
-                   Guard Off disables the watchdog completely so your normal Windows/OS power plan controls sleep.\n\
-                   Best Performance turns off both monitor-off and sleep and holds a dedicated OS wake lock (optional 1h/2h expiry).",
+            title: "What this app does",
+            body: "It turns the screen off and puts the PC to sleep when you have left and nothing is running. \
+                   It keeps the PC awake while an AI agent, a build, a render, a download, a call or a video is still going.",
         },
         GuideSection {
-            title: "2. The 11 Guard Conditions",
-            body: "1. Human Idle: Resets whenever keyboard or mouse input occurs.\n\
-                   2. Watched Agent CPU: Tracks AI agent & developer process trees (shells alone don't block; active workers do).\n\
-                   3. Active Downloads: Watches download clients over disk/network throughput.\n\
-                   4. Whole-PC CPU: Post-filter fallback protection for heavy background workloads.\n\
-                   5. Whole-PC Disk I/O: Attributed per-process after filtering out OS noise (Defender, SearchIndexer, Windows Update).\n\
-                   6. Whole-PC Network: Measures only default-route NIC traffic (ignoring loopback, WSL, Hyper-V, Docker bridges).\n\
-                   7. Signal Conditioning Filter: Rolling duty-cycle hysteresis across analog conditions 2, 3, 4, 5, 6, and 10.\n\
-                   8. Monitor Timeout Sync: Keeps OS display-off standby timer synced to Stage 1.\n\
-                   9. Power Requests: Tracks OS DISPLAY locks with per-owner visibility, ignore list, and automatic suppression of stale silent browser tabs (>60s).\n\
-                   10. Watched GPU (AI): Uses baseline-relative GPU utilization + NVML board power draw so steady desktop compositor activity (5-12%) never blocks sleep.\n\
-                   11. Mic & Camera (Meetings vs Creative): Meeting apps (Zoom, Teams, Discord) always block when active or receiving audio; creative apps (Premiere, DAWs, OBS) block only when real acoustic signal is Active.",
+            title: "The three modes",
+            body: "Automatic: the app decides. This is the normal setting.\n\
+                   Always on: the screen and the PC stay on, for one hour, two hours or until you change it.\n\
+                   Off: the app does nothing and your system's own power settings apply.",
         },
         GuideSection {
-            title: "3. How the Signal-Conditioning Filter Works (8/15 Indicator)",
-            body: "Instead of resetting the sleep countdown on a single 1-second spike, each analog condition maintains a sliding window (default 15s for system metrics, 10s for agents/downloads).\n\
-                   - Pending (e.g. 3/15): Brief blips are visible in the UI but do NOT reset the countdown.\n\
-                   - Busy (>= 8/15): Sustained or bursty real work flips the gate to Busy and pauses/resets sleep.\n\
-                   - Hysteresis (<= 2/15): Once Busy, it waits until activity clearly drops to unlatch, preventing flapping.",
+            title: "The four profiles",
+            body: "A profile only sets how long to wait after your last key press or mouse move.\n\
+                   Balanced: screen off after 2 minutes, sleep after 3.\n\
+                   Work: screen off after 5 minutes, sleep after 10.\n\
+                   Night: screen off and sleep after 1 minute.\n\
+                   Away: sleep after 30 seconds.\n\
+                   Choosing a profile also switches the mode back to Automatic.",
         },
         GuideSection {
-            title: "4. Passive Media Prompts & Session Locks",
-            body: "If you are sitting idle (in bed or across the room) watching or listening to media, a non-focus-stealing prompt asks whether playback should keep the PC awake.\n\
-                   - Clicking 'Keep awake' or 'Hide' binds a lock strictly to that player session (NOT track title, so playlists never re-prompt on next song).\n\
-                   - Stage 1 (display off) still proceeds to save screen energy unless monitor-speaker protection is active.\n\
-                   - Pausing/stopping playback for longer than pause_grace (default 60s) clears the lock automatically.",
+            title: "What keeps the PC awake",
+            body: "Jobs: known programs that are really working, such as Claude, Node, Cargo, Python, FFmpeg, Ollama, Blender or Premiere. Programs that are only open do not count.\n\
+                   Agents: coding tools that report when they start and finish.\n\
+                   Downloads, a busy processor, a busy disk and a busy network.\n\
+                   Calls and recordings, and anything that is playing.\n\
+                   Graphics card load is shown on the dashboard but never keeps the PC awake, because the desktop itself always uses it.",
         },
         GuideSection {
-            title: "5. Blocker Transparency & One-Tap Ignore",
-            body: "Every active blocker reports WHO holds the PC awake, HOW MUCH resource it uses, and SINCE WHEN.\n\
-                   If a background tool, antivirus, or paused app causes a false block, click '+ Ignore' right next to the blocker (or in the Web Dashboard) to ignore that process, disk noise, or power-request owner permanently.",
+            title: "Screen and PC are separate",
+            body: "During a job the screen still turns off, and only the PC stays awake. During a video or a call the screen stays on too. \
+                   Programs that hold on to the screen without making a sound for a minute are ignored.",
         },
         GuideSection {
-            title: "6. Why Won't My PC Sleep? Troubleshooting Checklist",
-            body: "1. Check the Intent badge & Active Blockers list at the top of Watchdog & Presets.\n\
-                   2. Look for a 'Probe Unavailable' badge on Cond 9 if running unelevated (run as Admin if you need Windows powercfg /requests inspection).\n\
-                   3. Check Block History tab for what held the machine awake overnight (including Unattended Wake entries).\n\
-                   4. Verify Best Performance mode or a hung Agent Lease (zombie detector alerts after 15m of 0% CPU/IO) isn't holding the lock.",
+            title: "Short bursts",
+            body: "A spike of a second or two is ignored. A short job pauses the countdown and it continues afterwards. \
+                   After a longer job the full waiting time starts again, so you can still come back to it.",
+        },
+        GuideSection {
+            title: "If the PC does not sleep",
+            body: "1. The Dashboard names what is keeping it awake. If that program should not count, choose Ignore next to it.\n\
+                   2. Check that the mode is Automatic.\n\
+                   3. The History page lists what kept the PC awake while you were away.\n\
+                   4. Without administrator rights, Windows does not tell apps who is asking for the screen. The app then judges by sound.",
         },
     ]
 }
@@ -352,16 +479,43 @@ mod tests {
     fn test_operational_mode_notes() {
         assert_eq!(
             OperationalMode::GuardOff.status_note(),
-            "Paused: watchdog is off. Your normal OS power settings apply."
+            "Not doing anything. Your normal system power settings apply."
         );
         assert_eq!(
             OperationalMode::SmartGuard.status_note(),
-            "Active: watchdog manages display-off and sleep."
+            "The screen turns off and the PC sleeps when you are away and nothing is running."
         );
         assert_eq!(
             OperationalMode::BestPerformance.status_note(),
-            "Locked awake: sleep and display-off are disabled until you turn this off."
+            "The screen and the PC stay on until you change this."
         );
+    }
+
+    #[test]
+    fn old_history_reasons_become_readable() {
+        assert_eq!(modern_reason("Human Idle (0s < 180s)"), None);
+        assert_eq!(
+            modern_reason("Agent CPU (ffmpeg.exe at 30.1% >= 2.0%)").unwrap(),
+            "FFmpeg was working"
+        );
+        assert_eq!(
+            modern_reason("Power Request (DISPLAY: vlc.exe)").unwrap(),
+            "VLC was showing a video"
+        );
+        assert_eq!(
+            modern_reason("Blocked by disk I/O: Adobe Premiere Pro.exe 9.1 MB/s (Disk 9.9 MB/s)")
+                .unwrap(),
+            "Premiere Pro was reading or writing files"
+        );
+        assert_eq!(
+            modern_reason("Passive Media ()").unwrap(),
+            "An app was playing"
+        );
+        assert_eq!(
+            old_program("Blocked by disk I/O: Adobe Premiere Pro.exe 9.1 MB/s (Disk 9.9 MB/s)"),
+            Some(("Adobe Premiere Pro.exe".to_string(), "Disk busy"))
+        );
+        assert_eq!(old_program("Whole-PC CPU (70% >= 60%)"), None);
     }
 
     #[test]

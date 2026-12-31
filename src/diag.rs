@@ -556,20 +556,26 @@ impl DiagnosticSession {
         self.media_close_requested = true;
         close_diag_media_tabs();
         InputShield::release_shield();
-        self.bg_activity_desc = "Diagnostic cancelled: all media tabs closed & workloads halted.".to_string();
+        self.bg_activity_desc =
+            "Diagnostic cancelled: all media tabs closed & workloads halted.".to_string();
         self.status_banner = format!("Diagnostic cancelled: {}", reason);
     }
 
     /// User-initiated action: Closes test video tabs immediately and advances to Phase 6.
     pub fn advance_to_phase6(&mut self) {
-        if self.active && (self.phase == DiagnosticPhase::Phase4PrimaryMedia || self.phase == DiagnosticPhase::Phase5SecondaryMedia) {
+        if self.active
+            && (self.phase == DiagnosticPhase::Phase4PrimaryMedia
+                || self.phase == DiagnosticPhase::Phase5SecondaryMedia)
+        {
             self.media_tabs_open = false;
             self.media_close_requested = true;
             close_diag_media_tabs();
             let p5_end = if self.total_secs <= 120 { 105 } else { 230 };
             self.elapsed_secs = p5_end;
             self.phase = DiagnosticPhase::Phase6AudioMicRelease;
-            self.bg_activity_desc = "Media tab closed early by user: entering Phase 6 audio release verification.".to_string();
+            self.bg_activity_desc =
+                "Media tab closed early by user: entering Phase 6 audio release verification."
+                    .to_string();
         }
     }
 
@@ -674,7 +680,13 @@ impl DiagnosticSession {
 
         // Compute seconds remaining in the current phase
         let phase_end = match next_phase {
-            DiagnosticPhase::Arming => if total <= 120 { 5 } else { 10 },
+            DiagnosticPhase::Arming => {
+                if total <= 120 {
+                    5
+                } else {
+                    10
+                }
+            }
             DiagnosticPhase::Phase1Baseline => p1_end,
             DiagnosticPhase::Phase2SyntheticPressure => p2_end,
             DiagnosticPhase::Phase3RevertPressure => p3_end,
@@ -812,7 +824,9 @@ impl DiagnosticSession {
             if self.external_audio_polluted_baseline {
                 self.revert_pressure_inconclusive = true;
                 revert_verified_now = Some(true);
-                note.push_str("[REVERT PRESSURE INCONCLUSIVE: External background audio held countdown] ");
+                note.push_str(
+                    "[REVERT PRESSURE INCONCLUSIVE: External background audio held countdown] ",
+                );
             } else {
                 let recovery_threshold = (self.baseline_median_cpu + 4.0).clamp(8.0, 35.0);
                 if cpu_pct <= recovery_threshold && disk_write_kbps <= 3500.0 {
@@ -832,7 +846,10 @@ impl DiagnosticSession {
             && !audio_render_active
             && !mic_capture_active;
         let disp_target_sec = if total <= 120 { 16 } else { 32 };
-        if next_phase == DiagnosticPhase::Phase1Baseline && sec >= disp_target_sec && self.display_off_simulated_at.is_none() {
+        if next_phase == DiagnosticPhase::Phase1Baseline
+            && sec >= disp_target_sec
+            && self.display_off_simulated_at.is_none()
+        {
             if baseline_idle_healthy || display_off_condition_met {
                 self.record_display_off_trigger(est_active_watts, est_display_off_watts);
                 display_off_fired = true;
@@ -845,7 +862,10 @@ impl DiagnosticSession {
         }
 
         let sleep_target_sec = if total <= 120 { 22 } else { 45 };
-        if next_phase == DiagnosticPhase::Phase1Baseline && sec >= sleep_target_sec && self.sleep_simulated_at.is_none() {
+        if next_phase == DiagnosticPhase::Phase1Baseline
+            && sec >= sleep_target_sec
+            && self.sleep_simulated_at.is_none()
+        {
             if baseline_idle_healthy || sleep_condition_met {
                 self.record_sleep_trigger(est_active_watts, est_sleep_watts);
                 sleep_fired = true;
@@ -884,7 +904,9 @@ impl DiagnosticSession {
             self.media_close_requested = true;
             self.media_tabs_open = false;
             launch_media = DiagLaunchMedia::CloseMedia;
-            note.push_str("[Auto-Closed Diagnostic Media Tabs in Chrome: Audio sessions released] ");
+            note.push_str(
+                "[Auto-Closed Diagnostic Media Tabs in Chrome: Audio sessions released] ",
+            );
         }
 
         // Phase 7: Human Behavior Analysis
@@ -1188,7 +1210,11 @@ impl DiagnosticSession {
             if self.reverse_sleep_inconclusive || self.external_audio_polluted_baseline {
                 format!(
                     "INCONCLUSIVE (Pre-existing audio active from '{}')",
-                    if self.external_audio_app.is_empty() { "Media Player" } else { &self.external_audio_app }
+                    if self.external_audio_app.is_empty() {
+                        "Media Player"
+                    } else {
+                        &self.external_audio_app
+                    }
                 )
             } else if self.reverse_sleep_attempted {
                 if self.reverse_sleep_blocked_by_guard {
@@ -1208,7 +1234,11 @@ impl DiagnosticSession {
             if self.revert_pressure_inconclusive || self.external_audio_polluted_baseline {
                 format!(
                     "INCONCLUSIVE (Pre-existing audio active from '{}')",
-                    if self.external_audio_app.is_empty() { "Media Player" } else { &self.external_audio_app }
+                    if self.external_audio_app.is_empty() {
+                        "Media Player"
+                    } else {
+                        &self.external_audio_app
+                    }
                 )
             } else if self.revert_pressure_triggered {
                 if self.revert_pressure_verified {
@@ -1508,7 +1538,8 @@ pub fn find_chrome_executable() -> Option<PathBuf> {
             return Some(pf);
         }
         // 2. Check 32-bit Program Files (x86)
-        let pf86 = PathBuf::from("C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe");
+        let pf86 =
+            PathBuf::from("C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe");
         if pf86.exists() {
             return Some(pf86);
         }
@@ -1536,7 +1567,8 @@ pub fn find_chrome_executable() -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        let mac_chrome = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        let mac_chrome =
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
         if mac_chrome.exists() {
             Some(mac_chrome)
         } else {
@@ -1545,7 +1577,12 @@ pub fn find_chrome_executable() -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        let binaries = ["google-chrome", "google-chrome-stable", "chromium-browser", "chromium"];
+        let binaries = [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium-browser",
+            "chromium",
+        ];
         for b in &binaries {
             if let Ok(out) = Command::new("which").arg(b).output() {
                 if out.status.success() {
@@ -1654,7 +1691,10 @@ pub fn close_diag_media_tabs() -> usize {
                 // Secondary: lofi hip hop / chill beats
                 if lower.contains("big buck bunny")
                     || lower.contains("lofi hip hop")
-                    || (lower.contains("youtube") && (lower.contains("bunny") || lower.contains("lofi") || lower.contains("60fps")))
+                    || (lower.contains("youtube")
+                        && (lower.contains("bunny")
+                            || lower.contains("lofi")
+                            || lower.contains("60fps")))
                 {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     let count_ptr = lparam as *mut usize;
@@ -1778,11 +1818,27 @@ mod win_input_shield {
 
     #[link(name = "user32")]
     extern "system" {
-        pub fn SetWindowsHookExW(id_hook: i32, lpfn: Option<HOOKPROC>, hmod: HINSTANCE, dw_thread_id: u32) -> HHOOK;
+        pub fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: Option<HOOKPROC>,
+            hmod: HINSTANCE,
+            dw_thread_id: u32,
+        ) -> HHOOK;
         pub fn UnhookWindowsHookEx(hhk: HHOOK) -> BOOL;
         pub fn CallNextHookEx(hhk: HHOOK, n_code: i32, wparam: usize, lparam: isize) -> isize;
-        pub fn GetMessageW(lpmsg: *mut MSG, hwnd: HWND, wmsgfiltermin: u32, wmsgfiltermax: u32) -> BOOL;
-        pub fn PeekMessageW(lpmsg: *mut MSG, hwnd: HWND, wmsgfiltermin: u32, wmsgfiltermax: u32, wremovemsg: u32) -> BOOL;
+        pub fn GetMessageW(
+            lpmsg: *mut MSG,
+            hwnd: HWND,
+            wmsgfiltermin: u32,
+            wmsgfiltermax: u32,
+        ) -> BOOL;
+        pub fn PeekMessageW(
+            lpmsg: *mut MSG,
+            hwnd: HWND,
+            wmsgfiltermin: u32,
+            wmsgfiltermax: u32,
+            wremovemsg: u32,
+        ) -> BOOL;
         pub fn TranslateMessage(lpmsg: *const MSG) -> BOOL;
         pub fn DispatchMessageW(lpmsg: *const MSG) -> isize;
         pub fn PostThreadMessageW(id_thread: u32, msg: u32, wparam: usize, lparam: isize) -> BOOL;
@@ -1801,7 +1857,11 @@ mod win_input_shield {
     const WM_KEYDOWN: usize = 0x0100;
     const WM_SYSKEYDOWN: usize = 0x0104;
 
-    pub unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    pub unsafe extern "system" fn low_level_mouse_proc(
+        code: i32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
         if code >= 0 && SHIELD_ACTIVE.load(Ordering::Relaxed) {
             SHIELD_NUDGES.fetch_add(1, Ordering::Relaxed);
             // Completely swallow mouse movement and clicks so Windows never moves cursor or resets idle!
@@ -1810,7 +1870,11 @@ mod win_input_shield {
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 
-    pub unsafe extern "system" fn low_level_kbd_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    pub unsafe extern "system" fn low_level_kbd_proc(
+        code: i32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
         if code >= 0 && SHIELD_ACTIVE.load(Ordering::Relaxed) {
             let kbd = lparam as *const KBDLLHOOKSTRUCT;
             if !kbd.is_null() && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN) {
@@ -1927,22 +1991,10 @@ impl InputShield {
 
                 // 4. Install hooks with real process module handle
                 let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
-                let h_mouse = unsafe {
-                    SetWindowsHookExW(
-                        WH_MOUSE_LL,
-                        Some(low_level_mouse_proc),
-                        hmod,
-                        0,
-                    )
-                };
-                let h_kbd = unsafe {
-                    SetWindowsHookExW(
-                        WH_KEYBOARD_LL,
-                        Some(low_level_kbd_proc),
-                        hmod,
-                        0,
-                    )
-                };
+                let h_mouse =
+                    unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0) };
+                let h_kbd =
+                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_kbd_proc), hmod, 0) };
 
                 // Watchdog thread to guarantee auto-release after duration + 5 seconds
                 let safety_tid = tid;

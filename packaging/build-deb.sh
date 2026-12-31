@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Debian (.deb) package generator for Agent Power Guard
-VERSION="1.3.2"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 ARCH="amd64"
 PKG_DIR="target/debian/agent-power-guard_${VERSION}_${ARCH}"
 
