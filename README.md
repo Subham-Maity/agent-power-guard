@@ -6,309 +6,94 @@
 
 ### Your PC should sleep when the *work* is done, not when a timer says so.
 
-**A native Rust watchdog that suspends your machine only when you _and_ your background coding agents are truly idle.**<br/>
-Claude Code, Cursor, Antigravity, Ollama, long builds, fine-tuning runs: they all finish. Then your PC sleeps.
+**Turns the screen off and puts the PC to sleep when you have left _and_ nothing is running.**<br/>
+Claude Code, Cursor, Ollama, long builds, renders and downloads: they all finish. Then your PC sleeps.
 
 [![Release](https://img.shields.io/github/v/release/Subham-Maity/agent-power-guard?label=release&color=10b981)](https://github.com/Subham-Maity/agent-power-guard/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/Subham-Maity/agent-power-guard/ci.yml?label=build)](https://github.com/Subham-Maity/agent-power-guard/actions)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust)
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-informational)
-![RAM](https://img.shields.io/badge/RAM-under%2015%20MB-brightgreen)
 ![No Electron](https://img.shields.io/badge/Electron-none-lightgrey)
 
 [**Download**](https://github.com/Subham-Maity/agent-power-guard/releases) ·
-[**Quick start**](#quick-start-in-60-seconds) ·
-[**Why it's different**](#why-agent-power-guard-is-different) ·
-[**Architecture**](#architecture-the-smart-parts) ·
-[**Agent integration**](#built-for-ai-coding-agents)
+[**What it does**](#what-it-does) ·
+[**Coding tools**](#coding-tools) ·
+[**Ignored programs**](#ignored-programs) ·
+[**Troubleshooting**](#troubleshooting)
 
 <br/>
 
-<img width="1069" height="1149" alt="Agent Power Guard GUI" src="https://github.com/user-attachments/assets/8d286957-530a-43a6-90ae-dbd3d4641a6c" />
-
-<br/>
-
-**If this saves you from a killed overnight build, a <img src="assets/icons/star.svg" width="16" height="16" align="absmiddle" alt="" /> star on GitHub helps other developers find it.**
+<img width="1120" alt="The dashboard: what keeps the PC awake, the modes and live graphs" src="assets/screenshot.png" />
 
 </div>
 
 ---
 
-## The problem every developer has hit
+## <img src="assets/icons/sparkles.svg" width="22" height="22" align="absmiddle" alt="" /> What it does
 
-You start a long task and walk away. One of two things happens:
+You start a long task and walk away. A normal sleep timer stops it halfway. "Never sleep" burns power all night after it is done. Agent Power Guard looks at what is really running and then decides:
 
-| What you set up | What goes wrong |
-|---|---|
-| **A fixed OS sleep timer** | The machine suspends halfway through `cargo build`, `npm install`, a LoRA fine-tune or a multi-step agent run. Hours of work gone. |
-| **"Never sleep" / a keep-awake toggle** | The PC (and its GPU) burns power all night after the work finished, because you forgot to turn it off. |
-| **A stuck power request** | An audio driver, a paused browser tab or a download manager holds a `SYSTEM_REQUIRED` lock and your PC never sleeps, and you cannot tell why. |
-
-Operating systems cannot tell *idle* from *busy*. **Agent Power Guard can.**
-
-It replaces the dumb timer with a watchdog that samples the machine every second, understands what is actually happening (you typing, an agent compiling, a call in progress, a movie playing, a model running on the GPU) and suspends the system **only when every enabled condition is quiet.**
-
----
-
-## <img src="assets/icons/sparkles.svg" width="22" height="22" align="absmiddle" alt="" /> At a glance
-
-| | |
-|---|---|
-| <img src="assets/icons/feather.svg" width="16" height="16" align="absmiddle" alt="" /> **Footprint** | Under **15 MB RAM** in normal use. Roughly **5 MB** once trimmed to the system tray. One native executable. |
-| <img src="assets/icons/zap.svg" width="16" height="16" align="absmiddle" alt="" /> **Speed** | A dedicated **1 Hz watchdog thread** with allocation-free sampling. The UI repaints at 1 Hz and never touches the decision loop. |
-| <img src="assets/icons/brain.svg" width="16" height="16" align="absmiddle" alt="" /> **Smarts** | **11 independent guard conditions** + a signal-conditioning layer + an intent state machine. |
-| <img src="assets/icons/ban.svg" width="16" height="16" align="absmiddle" alt="" /> **Zero bloat** | **No Electron. No WebView. No runtime.** Just Rust, `egui` and native OS APIs. |
-| <img src="assets/icons/monitor.svg" width="16" height="16" align="absmiddle" alt="" /> **Platforms** | Windows 10/11, Linux (X11 and Wayland), macOS (Apple Silicon and Intel). |
-| <img src="assets/icons/bot.svg" width="16" height="16" align="absmiddle" alt="" /> **Agent-ready** | `run` wrapper, stdio **MCP server**, REST API, and 8 built-in agent profiles. |
-| <img src="assets/icons/smartphone.svg" width="16" height="16" align="absmiddle" alt="" /> **Remote control** | QR-paired mobile dashboard, multi-machine fleet view, Wake-on-LAN relay. |
-| <img src="assets/icons/lock.svg" width="16" height="16" align="absmiddle" alt="" /> **Private** | No telemetry. Token-authenticated local API bound to `127.0.0.1` by default. |
-| <img src="assets/icons/flask.svg" width="16" height="16" align="absmiddle" alt="" /> **Tested** | Unit tests across the filters, intent logic, parsers and QR encoder, plus scenario-replay tests of the evaluator, run on 3 OSes in CI. |
-
----
-
-## <img src="assets/icons/rocket.svg" width="22" height="22" align="absmiddle" alt="" /> Why Agent Power Guard is different
-
-### 1. It understands *intent*, not just activity
-
-Every second the watchdog classifies what the machine is doing, in strict precedence order:
-
-`Best Performance` → `Guard Off` → `Explicit Hold` → `Meeting Live` → `Passive Media` → `Active Work` → `Human Active` → `Idle & Ready`
-
-Stage 1 (display off) and Stage 2 (sleep) are decided independently, so listening to a podcast can turn the screen off without killing the audio, and a muted Zoom call still protects the machine.
-
-### 2. One-second spikes never ruin your countdown
-
-Most tools reset their timer on any blip. Agent Power Guard feeds every analog metric (agent CPU, downloads, whole-PC CPU, disk, network, GPU) through a **rolling-window duty-cycle filter with hysteresis**:
-
-```
-Quiet  ──(any sample)──▶  Pending  ──(≥ 8 of 15 s over threshold)──▶  Busy
-  ▲                                                                     │
-  └──────────────────(≤ 2 of 15 s over threshold)───────────────────────┘
-```
-
-- A single huge spike counts as **1 sample**, so it shows as `Pending` and **does not reset the countdown**.
-- Real, bursty work that alternates active and idle still crosses the duty-cycle line and holds the machine awake.
-- Once `Busy`, it unlatches only when activity clearly drops, so it never flaps.
-
-It is deliberately *not* an EMA: a brief spike cannot artificially extend blocking after it has passed.
-
-### 3. It tells you exactly *why* your PC won't sleep
-
-No more guessing. Every blocker shows **which condition, which process, how much resource, and since when**, with a one-tap **`+ Ignore`** button, in the desktop UI, the tray tooltip and the web dashboard:
-
-```json
-{ "condition": 5, "name": "Disk I/O", "who": "cargo.exe", "value": "14.2 MB/s", "since_secs": 18 }
-```
-
-A **Block History** tab then answers the question *"what kept my PC awake last night?"*
-
-### 4. It is honest when it cannot see
-
-If a probe is unavailable (for example `powercfg /requests` without admin rights, or no `nvml.dll`), the UI shows an explicit **Probe Unavailable** badge. It never silently reports "idle" or silently blocks.
-
-### 5. It learns your machine
-
-- **Adaptive GPU baseline:** learns your idle desktop-compositor floor and triggers on `floor + margin`, plus NVML board power draw. Static VRAM allocation alone never blocks sleep.
-- **Process-tree attribution:** an idle `code.exe` or `cursor.exe` shell does not block sleep, but an active `cargo`, `rustc` or `node` worker it spawned does.
-- **Attributed disk and network:** per-process disk I/O bounded by real physical SSD throughput, minus Defender/indexer noise; network measured only on default-route interfaces, ignoring WSL, Hyper-V, Docker and loopback.
-- **Adaptive threshold suggestions:** gentle suggestions from idle baselines. It never silently edits your config.
-
-### 6. It is genuinely lightweight
-
-| | Agent Power Guard | A typical Electron utility |
+| | The screen | The PC |
 |---|---|---|
-| Runtime | Native Rust binary | Bundled Chromium + Node |
-| Memory | Under 15 MB (about 5 MB in tray) | Commonly 100 MB or more |
-| Renderer | `glow` (OpenGL), repaint throttled to 1 Hz | Full browser engine |
-| Startup | Single executable, no runtime to boot | Browser engine startup |
-| Remote dashboard | One static HTML file, no build step, no CDN | Usually a separate web stack |
+| You are using it | stays on | stays awake |
+| You left, nothing is running | turns off after 2 minutes | sleeps after 3 minutes |
+| You left, a job is running | turns off after 2 minutes | stays awake until the job ends |
+| A film, a presentation or a call | stays on | stays awake |
 
----
+These are the times of the **Balanced** profile. **Work** (5 and 10 minutes), **Night** (1 minute) and **Away** (30 seconds) are one click away, and you can set your own.
 
-## <img src="assets/icons/zap.svg" width="22" height="22" align="absmiddle" alt="" /> Quick start in 60 seconds
+There are three modes:
 
-1. **Download** the installer for your OS from the [Releases page](https://github.com/Subham-Maity/agent-power-guard/releases).
-2. **Launch** the app and pick the **15s Test** preset.
-3. **Take your hands off** the mouse and keyboard. Watch the live countdown. Any condition marked **BLOCKING SLEEP** lists its exact reason.
-4. When all conditions pass and the countdown hits zero, the PC suspends. Move the mouse to wake it; the watchdog restarts its cycle automatically.
-5. Switch to a real preset (the default is **3 minutes**) once you like how it behaves.
+- **Automatic** does what the table says.
+- **Always on** keeps the screen and the PC on, for as long as you like or for some hours.
+- **Off** leaves everything to the power settings of your system.
 
-### Wrap any long task in one command
+Choosing a profile always switches back to Automatic.
+
+## <img src="assets/icons/brain.svg" width="22" height="22" align="absmiddle" alt="" /> How it knows that something is running
+
+Every second it looks at:
+
+1. **Your coding tools.** Connected tools report when a task starts and when it ends. This is the most exact way. See [Coding tools](#coding-tools).
+2. **Agent sessions.** Claude Code, Codex, Gemini CLI and OpenCode write to a session file while they work. Only the time of the last change is read, never the content.
+3. **Programs that work.** Compilers, package managers, renderers, local models, backups, downloads and your own list. A program that is only open does not count.
+4. **The whole PC.** A busy processor, disk or network, for work that no other rule knows. A burst of a few seconds is ignored.
+5. **Calls, recordings and video.** A program that asks to keep the screen on, but has been silent for a minute, is ignored. Browsers and chat apps often forget to take that request back.
+
+**The graphics card never keeps the PC awake.** Its use is never really zero, because drawing the desktop needs it too. It is shown on the dashboard for information.
+
+The dashboard always says in one sentence what keeps the PC awake, and has an **Ignore** button next to it.
+
+## <img src="assets/icons/bot.svg" width="22" height="22" align="absmiddle" alt="" /> Coding tools
+
+Open **Coding tools** in the app. It lists the tools it finds on your PC, and **Connect** sets one up:
+
+| Tool | How it reports |
+|---|---|
+| Claude Code, Codex, Gemini CLI | By a hook that the tool runs itself. Costs no tokens and does not depend on the model. |
+| Antigravity, Cursor, Windsurf, VS Code | Through MCP. The agent is asked to call `task_started` and `task_finished`, so it depends on the model. |
+
+Connecting adds one entry to the tool's own settings file and keeps a copy of the old file next to it. **Disconnect** removes only that entry. Nothing is connected without your click, and the app also works without it.
+
+For everything else, put the command behind `run`. The PC stays awake until it ends, also when it crashes:
 
 ```bash
-agent-power-guard run -- claude
-agent-power-guard run -- cargo test --workspace
-agent-power-guard run --max-mins 120 --reason "LoRA fine-tuning" -- python train.py
+agent-power-guard run -- npm run build
 ```
 
-The PC stays awake while the task runs, then sleeps shortly after it finishes. If the task crashes, the lease is released within 1 to 2 seconds.
+More in [docs/agents.md](docs/agents.md).
 
----
+## <img src="assets/icons/pause.svg" width="22" height="22" align="absmiddle" alt="" /> Ignored programs
 
-## <img src="assets/icons/compass.svg" width="22" height="22" align="absmiddle" alt="" /> How it works
+Some programs always do a little, like a live wallpaper. Put them on the list under **Ignored programs** and they never keep the PC awake again.
 
-```mermaid
-flowchart TD
-    A["You step away"] --> B["Stage 1: Display off (default 2 min idle)"]
-    B --> C{"Any guard condition or agent lease blocking?"}
-    C -- "Yes" --> D["Stay awake. Display stays off. Countdown resets"]
-    D --> C
-    C -- "No" --> E["30 s or less left: grace banner (Postpone +15 min / Sleep now)"]
-    E --> F["Stage 2: Suspend (S3 / Modern Standby)"]
-    F --> G["You return: input wakes the PC and the cycle restarts"]
-```
+The app also looks through its own history and shows which programs kept the PC awake while you were away. If you like, a model judges them:
 
-Stage 1 turns the display off first (saving power and protecting OLED panels) while CPU, GPU, network and agents keep working. Stage 2 suspends the whole system. Any blocker resets the countdown, and resuming from sleep resets it too, so the machine never suspends again immediately after waking.
+- **Claude Code**, if it is installed. It searches the web for programs it does not know and uses a little of your plan.
+- **A model on your PC**, through Ollama or LM Studio. Only the program names are looked up on the web (DuckDuckGo and Wikipedia).
 
----
-
-## <img src="assets/icons/layers.svg" width="22" height="22" align="absmiddle" alt="" /> Architecture: the smart parts
-
-```mermaid
-flowchart LR
-    subgraph P["Platform layer (native OS APIs)"]
-        P1["Input idle"]
-        P2["CPU, disk, network, process tree"]
-        P3["GPU and NVML power"]
-        P4["Mic, camera, audio, media"]
-        P5["Power requests"]
-    end
-
-    subgraph W["Watchdog thread (1 Hz)"]
-        W1["Sample metrics"]
-        W2["Signal conditioning (duty-cycle + hysteresis)"]
-        W3["Intent classification"]
-        W4["Pure evaluator"]
-        W5["Countdown, display-off, suspend"]
-        W1 --> W2 --> W3 --> W4 --> W5
-    end
-
-    S[("Arc&lt;Mutex&lt;SharedState&gt;&gt;")]
-
-    subgraph F["Frontends (read and mutate shared state only)"]
-        F1["egui window"]
-        F2["System tray"]
-        F3["HTTP API and web dashboard"]
-        F4["CLI and MCP server"]
-    end
-
-    P --> W
-    W <--> S
-    S <--> F
-```
-
-### Design decisions that make it fast and smooth
-
-- **The watchdog is independent of the UI.** `eframe` stops running UI code when the window is minimized or the display is off, which is exactly when the sleep timer matters. All timing, sampling and decisions run on a dedicated thread. The GUI, tray, HTTP server and CLI only read and mutate shared state, so closing the window never stops protection.
-- **A pure, replay-tested evaluator.** The decision logic is a pure function over a snapshot of the world. That is why it can be covered by scenario-replay tests (idle ready, bursty compile, muted meeting, passive media, zombie lease and more) instead of relying on manual poking.
-- **Allocation-free sampling.** One `System`, `Networks` and `Disks` instance is created once and refreshed selectively every second, rather than calling `refresh_all()`.
-- **Small memory footprint by design.** The `glow` (OpenGL) renderer instead of `wgpu`, repaints throttled to 1 Hz, and the working set trimmed when the window is hidden in the tray.
-- **Native OS APIs, no helper processes.** Windows uses `windows-sys` and `windows` (CoreAudio, WinRT SMTC); Linux and macOS use platform tools and D-Bus. Release builds use fat LTO, one codegen unit, `panic = "abort"` and stripped symbols.
-- **Dedicated wake-lock thread.** *Best Performance* mode holds an explicit OS wake lock (`SetThreadExecutionState`, `systemd-inhibit`, `caffeinate`) on its own thread.
-- **Network calls never block the loop.** Notifications and update checks run on a separate worker thread, so the 1 Hz watchdog is never delayed.
-- **Media locks bind to session identity, not track title.** Playlists never re-prompt on the next song; the lock clears automatically after the pause grace period.
-- **Wake classification without disabling wake events.** Resumes are classified as `User Input`, `Scheduled Timer` or `Unattended`, with a short 120 s return-to-sleep timer for unattended wakes.
-- **No frontend build step.** The remote dashboard is one static HTML file served by the embedded server.
-- **Zero-dependency QR encoder.** `src/qr.rs` is an in-tree encoder (versions 1 to 10, EC levels L and M, byte mode) with unit tests.
-
-| Component | Crate / API |
-|---|---|
-| GUI | `eframe` / `egui` (glow backend), `egui_plot` |
-| System sampling | `sysinfo` |
-| Tray | `tray-icon` |
-| Serialization | `serde`, `serde_json` |
-| Images | `image` (png, ico) |
-| Windows APIs | `windows-sys`, `windows` (CoreAudio and WinRT SMTC) |
-| Windows packaging | `embed-manifest`, `winres`, WiX Toolset v3 |
-| QR codes | in-tree `src/qr.rs` (no dependency) |
-
----
-
-## <img src="assets/icons/sliders.svg" width="22" height="22" align="absmiddle" alt="" /> Three modes, one switch
-
-| Mode | What it does |
-|---|---|
-| <img src="assets/icons/shield.svg" width="16" height="16" align="absmiddle" alt="" /> **Smart Guard** | The intent-aware watchdog manages Stage 1 display-off and Stage 2 sleep. *This is the default.* |
-| <img src="assets/icons/pause.svg" width="16" height="16" align="absmiddle" alt="" /> **Guard Off** | The watchdog pauses and your normal OS power plan takes over. |
-| <img src="assets/icons/rocket.svg" width="16" height="16" align="absmiddle" alt="" /> **Best Performance** | Display and PC stay awake via an explicit OS wake lock, with optional **1h / 2h / ∞** timers. |
-
-Switch from the top control, the tray menu, or `POST /api/operational_mode`.
-
----
-
-## <img src="assets/icons/bot.svg" width="22" height="22" align="absmiddle" alt="" /> Built for AI coding agents
-
-Three ways to integrate, from zero-config to fully scripted:
-
-| Method | Setup | Best for |
-|---|---|---|
-| **1. `run` wrapper** | Zero config | Any CLI tool, script or agent |
-| **2. MCP server** | Paste one config entry | Claude Code, Cursor, Antigravity |
-| **3. CLI / REST API** | A line in a script | CI/CD, custom pipelines, batch jobs |
-
-### 1. Process wrapper (recommended)
-
-Ties the lease to the child's PID. The lease is released when the process exits or crashes, `Ctrl+C` terminates the child gracefully and releases the lease, and the child's exit code is forwarded.
-
-```bash
-agent-power-guard run -- claude
-agent-power-guard run -- cargo test --workspace
-agent-power-guard run --max-mins 120 --reason "LoRA fine-tuning" -- python train.py
-```
-
-### 2. MCP server
-
-`agent-power-guard mcp` is a stdio Model Context Protocol server. Let the agent decide when to hold the lock:
-
-| Tool | Description |
-|---|---|
-| `keep_awake(minutes, reason)` | Request a keep-awake lease |
-| `release()` | Release the active agent lease |
-| `status()` | Countdown, failing blockers and lease details |
-| `postpone(minutes)` | Defer automated sleep |
-
-```bash
-claude mcp add agent-power-guard -- agent-power-guard mcp
-```
-
-Claude Code (`~/.claude.json` or `.claude/config.json`), Cursor (`.cursor/mcp.json`) and Antigravity all accept the same entry:
-
-```json
-{
-  "mcpServers": {
-    "agent-power-guard": {
-      "command": "agent-power-guard",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-In Cursor you can instead use **Settings → Features → MCP → + Add New MCP Server** with type `command` and command `agent-power-guard mcp`.
-
-Shell-hook alternative for any agent: run `agent-power-guard lease 60 "Claude agent running"` before a task and `agent-power-guard release` afterwards. See [`docs/agents.md`](docs/agents.md) for the full guide.
-
-### 3. Agent profiles and noise filtering
-
-Select a profile under **Conditions → Watched Agent Processes**:
-
-| Profile | Process names |
-|---|---|
-| Claude Code | `claude, code` |
-| Cursor | `cursor, code, language_server` |
-| Antigravity | `antigravity, language_server` |
-| Ollama & Local LLM | `ollama, llama, vllm` |
-| Docker & Containers | `docker, dockerd, containerd, wsl` |
-| Rust / Cargo Toolchain | `cargo, rustc, rust-analyzer` |
-| Node / Web Toolchain | `node, npm, pnpm, bun, tsc, esbuild, vite` |
-| Python ML | `python, torch, jupyter` |
-
-`ignored_processes` excludes noisy background processes (language-server spikes, Git background indexers, telemetry agents) from resetting the timer. Change it with `POST /api/ignore/add`, `POST /api/ignore/remove`, or the **+ Ignore** button in the dashboard.
-
-### Zombie lease protection
-
-PID-bound leases that sit at about 0% subtree CPU and disk are detected as idle. You get an alert before the optional expiry, so a hung agent cannot hold your machine awake forever.
+The model gets the measurements of each program and answers with a reason. It only suggests. You decide, and without a model you still see the measurements.
 
 ---
 
@@ -390,124 +175,17 @@ Release binaries are not signed with a paid code-signing certificate (see [Troub
 
 ---
 
-## <img src="assets/icons/shield.svg" width="22" height="22" align="absmiddle" alt="" /> The 11 guard conditions
+## <img src="assets/icons/smartphone.svg" width="22" height="22" align="absmiddle" alt="" /> Phone and web
 
-Each condition can be switched off and tuned independently. The numbering matches the `condN_pass` fields of the HTTP API. Suspend happens only when **every enabled condition passes**.
-
-| # | Condition | Blocks sleep when | Default |
-|---|---|---|---|
-| 1 | **Human input idle** | Last mouse or keyboard input is more recent than the threshold | 180 s |
-| 2 | **Watched agent CPU** | Process-tree worker children matching the watch list exceed the threshold (sustained) | 2.0 % |
-| 3 | **Active downloads** | Download managers (`idman`, `aria2c`, `qbittorrent`, `fdm`) exceed the threshold | 100 KB/s |
-| 4 | **Whole-PC CPU** | Total CPU minus Agent Power Guard's own CPU exceeds the threshold (sustained) | 30 % |
-| 5 | **Attributed disk I/O** | Per-process disk I/O bounded by physical SSD throughput (`IOCTL_DISK_PERFORMANCE`), excluding background noise (`MsMpEng`, `SearchIndexer`, etc.) and browser/WebView IPC, exceeds the threshold | 10,000 KB/s |
-| 6 | **Default-route network** | Default-route (`0.0.0.0/0`, `::/0`) throughput exceeds the threshold (ignores WSL, Docker, loopback) | 200 KB/s |
-| 7 | **Signal-conditioning filter** | Rolling-window duty cycle + hysteresis across the analog checks (`Busy` ≥ 8/15 s, clears ≤ 2/15 s) | 15 s (8/2) |
-| 8 | **Monitor timeout and speaker protection** | Syncs the OS display timeout with Stage 1; skips display-off if HDMI/monitor speakers are playing audio | 2 min |
-| 9 | **Power requests** | Active `DISPLAY` locks (suppresses silent paused browser tabs after 60 s; degrades cleanly if unprivileged) | on |
-| 10 | **Adaptive GPU activity** | GPU utilization exceeds `max(threshold, idle_floor + margin)` across NVML adapters, plus board power draw | 5 % (+12 % floor margin) |
-| 11 | **Mic and camera + signal presence** | Strict on calls (`Zoom`, `Teams`, `Meet`, `Discord`); creative tools (`Premiere`, `OBS`) require an active capture signal | on |
-
-<details>
-<summary><b>How the intent engine handles each condition (click to expand)</b></summary>
-
-<br/>
-
-- **Signal-conditioning layer:** Transient 1-second spikes enter `Pending` without resetting the sleep countdown or blocking Stage 1 display-off. Only sustained `Busy` duty cycles block sleep, and hysteresis clears smoothly when quiet.
-- **Condition 2** traverses parent-child process trees so idle IDE windows (`code.exe`, `cursor.exe`) don't block sleep by themselves, while active spawned workers and compilers (`cargo`, `node`, `rustc`) do.
-- **Conditions 5 and 6** bound per-process disk I/O by physical SSD throughput while excluding antivirus/indexing noise, browser/WebView Mojo IPC and virtual adapters. They show both effective and raw metrics (`proc_rate (Disk total)`) plus top-5 raw I/O diagnostics.
-- **Condition 8 and passive media:** Audio-only playback allows Stage 1 display-off while keeping the machine awake (unless playing through monitor/HDMI speakers). Fullscreen or windowed media idle triggers a non-focus-stealing topmost prompt (**Keep Awake / Sleep Now / Hide**) locked to the session identity (`app + session`) until the pause grace expires.
-- **Conditions 9 and 10 probe health:** When standard-user privileges block `powercfg /requests`, or `nvml.dll` is absent, an explicit **Probe Unavailable** badge appears instead of a silent misreport.
-- **Condition 11** pairs OS mic/camera checks (`CapabilityAccessManager` / PulseAudio) with live CoreAudio peak capture classification (`Dead / Ambient / Active`), so DAWs in standby don't block sleep while muted calls stay protected.
-
-</details>
-
-### <img src="assets/icons/film.svg" width="18" height="18" align="absmiddle" alt="" /> Passive media: watch or listen without fighting your PC
-
-Lying in bed with a video on and the PC idle? CoreAudio render sessions plus WinRT SMTC detect playback and raise a **non-focus-stealing prompt**:
-
-> **Keep Awake · Sleep Now · Hide**
-
-- The choice binds to that player session, not the track title, so playlists never re-prompt.
-- Stage 1 still turns the display off to save energy, unless audio is playing through monitor/HDMI speakers.
-- Pausing or stopping for longer than the pause grace (default 60 s) clears the lock automatically.
-
-### <img src="assets/icons/mic.svg" width="18" height="18" align="absmiddle" alt="" /> Meetings and creative apps, handled differently
-
-- **Calls** (`Zoom`, `Teams`, `Meet`, `Discord`): always protected, even when muted.
-- **Creative tools** (`Premiere`, `Resolve`, `Audacity`, `OBS`): block only when real acoustic or camera capture is happening. A DAW sitting in standby with an open mic handle won't keep your PC awake.
+The same controls work in a browser on this PC. After you allow other devices, scan the QR code with your phone. The page can also show your other PCs, and wake a sleeping one with Wake-on-LAN. See [docs/remote-wake.md](docs/remote-wake.md).
 
 ---
 
-## <img src="assets/icons/timer.svg" width="22" height="22" align="absmiddle" alt="" /> Presets, profiles and schedules
+## <img src="assets/icons/leaf.svg" width="22" height="22" align="absmiddle" alt="" /> Savings
 
-### Timeout presets
+The app records how long the screen was really off and how long the PC slept, and works out the electricity, money and CO₂ from your watts and your price. **Work out my PC's watts** reads the parts of your PC and prepares a question for any AI chat, whose answer you paste back.
 
-| Preset | Sleep after | Display off |
-|---|---|---|
-| 15s Test | 15 s | 1 min |
-| **3m (default)** | 3 min | 2 min |
-| 5m | 5 min | 3 min |
-| 10m | 10 min | 5 min |
-| 15m | 15 min | 10 min |
-| 30m | 30 min | 15 min |
-| 45m | 45 min | 20 min |
-| 1h | 1 h | 30 min |
-| 2h / 3h | 2-3 h | 45-60 min |
-| Custom | 10 s - 3 h | 1 min - 3 h |
-
-### Timeout profiles
-
-Switch profiles without touching sliders (`POST /api/mode`):
-
-| Mode | Idle | Display timeout | Agent CPU |
-|---|---|---|---|
-| Balanced (default) | 3 min | 2 min | 2.0 % |
-| Work | 10 min | 5 min | 1.0 % |
-| Night | 1 min | 1 min | 1.0 % |
-| Away | 30 s | 1 min | 1.0 % |
-| Custom | user-defined thresholds are preserved | | |
-
-The tray icon's right-click menu switches modes, starts a 1-hour Keep Awake, or postpones sleep (+15 min).
-
-### Quiet hours
-
-Configure automated quiet periods (for example `23:00` to `07:00`). During quiet hours the watchdog downshifts to the aggressive `Night` or `Away` thresholds. **Sleep After Lease Ends** puts the machine to sleep the moment an agent task or wrapped build completes, even overnight.
-
-### Laptop battery awareness
-
-- Detects AC versus battery via `GetSystemPowerStatus` (Windows), `/sys/class/power_supply` (Linux) and `pmset -g batt` (macOS). Desktops without a battery are unaffected.
-- **Battery profile:** shorter idle timeout (default 60 s) and tighter CPU limit (default 1.0 %) when unplugged.
-- **Emergency low-battery sleep:** forces sleep or hibernate below a critical cutoff (default 15 %).
-
-### Scheduled wake timers
-
-Schedule recurring or one-off wake events (for example `02:00` for a backup or CI job) using native OS facilities: Windows Task Scheduler (`-WakeToRun`), Linux `rtcwake`, macOS `pmset schedule wake`. After waking, the watchdog resumes monitoring and returns the machine to sleep once conditions are idle. Also available as `POST /api/wake_timer/add`.
-
----
-
-## <img src="assets/icons/smartphone.svg" width="22" height="22" align="absmiddle" alt="" /> Remote dashboard
-
-A responsive, mobile-first dashboard is built into the app (`assets/dashboard.html`: one static file, no build step, no external scripts or CDNs). Enable LAN access from the **Web & Mobile Remote** tab.
-
-- **QR pairing.** The tab renders a QR code that opens the dashboard with the token pre-loaded in the URL fragment (`#t=<token>`). The dashboard stores the token in browser `localStorage` and removes it from the address bar. The pairing URL grants full remote control: do not share or publish screenshots of the QR code.
-- **Installable web app.** A web app manifest, icons and mobile viewport tags allow **Add to Home Screen** on Safari and Chrome. For HTTPS outside your LAN, use Tailscale Serve: `tailscale serve https / http://127.0.0.1:49281`.
-- **Live sparklines.** 120-second rolling trends for agent CPU, GPU, whole-PC CPU and network, drawn as inline SVG.
-- **Active processes with 1-tap ignore.** The top 8 processes by CPU are listed; agent-keyword matches are badged. **+ Ignore** appends a process to the ignore list with no restart.
-- **Multi-machine fleet.** The **Multi-Machine Fleet** tab lists peers with state badges (`ARMED`, `BLOCKED`, `PAUSED`, `OFFLINE`), countdowns, blockers, CPU/GPU and mode, refreshed every 3 seconds. Peers have a permission (`control` or `view`) and an optional MAC address. `control` peers expose +15m, Sleep and Toggle; peers with a MAC expose Wake-on-LAN.
-- **Wake-on-LAN info.** The dashboard shows the PC's LAN IP and MAC address for use with any phone WoL app.
-
-### Remote wake
-
-A sleeping PC cannot serve web traffic. Send a magic packet from another machine on the LAN:
-
-```bash
-agent-power-guard wol 00:11:22:33:44:55 192.168.1.255
-```
-
-To wake a machine from outside your network, use a Tailscale subnet router, an always-on node (Raspberry Pi, NAS, router) running the relay, or your router's WoL feature. Requirements: WoL enabled in BIOS/UEFI and in the adapter properties, wired Ethernet (Wi-Fi radios power down during sleep), and Windows Fast Startup disabled. Full guide: [`docs/remote-wake.md`](docs/remote-wake.md).
-
-**Wake relay.** `agent-power-guard relay 49282` turns a lightweight device into an authenticated relay serving `GET /relay/status` and token-protected `POST /relay/wake?mac=XX:XX:XX:XX:XX:XX&bcast=...`. The standalone relay runs without the GUI, `egui` or `sysinfo`, at roughly **2-3 MB of RAM**.
+Versions before 1.4 also counted time in which the screen was really on. Old entries can therefore be too high. You can delete them under **Savings**.
 
 ---
 
@@ -536,64 +214,37 @@ agent-power-guard run [--max-mins N] [--reason TEXT] -- <command>
 
 ## <img src="assets/icons/plug.svg" width="22" height="22" align="absmiddle" alt="" /> HTTP API
 
-A local API is served on port `49281`. It binds to `127.0.0.1` and generates a random 256-bit token on first run.
+A local API is served on port `49281`. It answers only this PC until you allow other devices, and generates a random 256-bit token on first run.
 
 **Authentication.** All `/api/*` endpoints require the token in `Authorization: Bearer <token>` or `X-APG-Token: <token>`. The CLI reads the token from `api_token.txt` (see [Configuration](#configuration-and-data-files)). Missing or invalid tokens return `401 Unauthorized`; IPs exceeding 10 failed attempts per minute return `429 Too Many Requests` (`Retry-After: 60`). Comparison is constant-time to prevent timing attacks. When LAN access is enabled, `/api/*` endpoints and `OPTIONS` preflights emit `Access-Control-Allow-Origin: *` for multi-machine fleet polling; otherwise cross-origin browser requests are rejected with `403`.
 
 | Endpoint | Method | Parameters | Description |
 |---|---|---|---|
 | `/` | GET | `#t=<token>` | Remote dashboard (token read from the URL fragment) |
-| `/api/status` | GET | | Countdown, operational mode, intent, structured blockers, media/mic/GPU/power-request telemetry, leases |
-| `/api/operational_mode` | POST | `mode=smart_guard\|guard_off\|best_performance&hours=N` | Switch top-level operational mode (optional expiry hours for Best Performance) |
+| `/api/status` | GET | | Mode, countdown, reasons, live values and graphs |
+| `/api/agent` | POST | `event=started\|finished&id=<session>&name=<tool>` | A coding tool starts or finishes a task |
+| `/api/operational_mode` | POST | `mode=smart_guard\|guard_off\|best_performance&hours=N` | Switch top-level operational mode (`best_performance` is Always on, with optional hours) |
 | `/api/media_prompt` | POST | `action=keep\|sleep\|hide` | Respond to an active passive-media prompt |
-| `/api/guide` | GET | | Built-in `(i)` Guide sections explaining modes, intent and signal conditioning |
+| `/api/guide` | GET | | The texts of "How it works" |
 | `/api/sleep` | POST | | Suspend immediately |
 | `/api/postpone` | POST | `mins=15` | Postpone sleep |
-| `/api/toggle_guard` | POST | | Toggle between `Smart Guard` and `Guard Off` |
+| `/api/toggle_guard` | POST | | Toggle between Automatic and Off |
 | `/api/lease` | POST | `mins=30&reason=Build&pid=1234` | Grant a sleep lease (optionally PID-bound with zombie detection) |
 | `/api/release` | POST | | Clear all leases |
-| `/api/mode` | POST | `name=balanced\|work\|night\|away` | Switch timeout preset profile |
+| `/api/mode` | POST | `name=balanced\|work\|night\|away` | Choose a profile and switch to Automatic |
 | `/api/schedule/stay_awake` | POST | `mins=60` | Schedule a temporary keep-awake |
 | `/api/wake_timer/add` | POST | `time=02:00&label=Backup` | Schedule an OS RTC / Task Scheduler wake timer |
 | `/api/wake_timer/delete` | POST | `id=<timer_id>` | Delete a scheduled wake timer |
 | `/api/history` | GET | | Recent block-reason history and wake records |
 | `/api/history/clear` | POST | | Clear block-reason history |
-| `/api/ignore/add` | POST | `process=<name>&kind=process\|disk_noise\|power_owner` | Add a target to the process, disk-noise or power-request ignore list |
-| `/api/ignore/remove` | POST | `process=<name>` | Remove a process keyword from the ignore list |
+| `/api/ignore/add` | POST | `process=<name>` | Never let this program keep the PC awake |
+| `/api/ignore/remove` | POST | `process=<name>` | Take a program off that list |
 | `/api/peers` | GET | | Configured fleet peers |
 | `/api/peers/add` | POST | `name=&url=&token=&permission=&mac=` | Add or update a fleet peer |
 | `/api/peers/remove` | POST | `id=<peer_id>` | Remove a fleet peer |
 | `/api/wol` | POST | `mac=&bcast=` | Broadcast a Wake-on-LAN magic packet |
 | `/api/notify/test` | POST | | Send a test notification on all configured channels |
 | `/api/energy/clear` | POST | | Clear energy history |
-
-<details>
-<summary><b>Example <code>/api/status</code> response and extra fields</b></summary>
-
-<br/>
-
-```json
-{
-  "guard_enabled": true,
-  "operational_mode": "smart_guard",
-  "intent": "ActiveWork",
-  "intent_label": "Active Work (cargo.exe)",
-  "all_conditions_pass": false,
-  "countdown_secs": 180,
-  "countdown_max": 180,
-  "blocker_banner_text": "Blocked by Attributed Disk I/O (cargo.exe)",
-  "structured_blockers": [
-    { "condition": 5, "name": "Disk I/O", "who": "cargo.exe", "value": "14.2 MB/s", "since_secs": 18, "ignore_target": "cargo.exe", "ignore_kind": "disk_noise" }
-  ],
-  "live_idle_secs": 42,
-  "live_agent_cpu": 4.8,
-  "agent_lease_active": false
-}
-```
-
-Other fields consumed by the bundled dashboard: `operational_mode_note`, `stage1_display_off_allowed`, `defer_display_off_for_monitor_audio`, `media` (`prompt_active`, `app`, `title`, `lock_active`, `lock_app`), `mic_cam` (`mic_active`, `cam_active`, `app`, `signal_state`, `capture_peak`), `power_requests` (`display_active`, `suppressed_browser`, `unavailable`, `owners`), `gpu` (`util_pct`, `floor_pct`, `effective_threshold_pct`, `power_mw`, `unavailable`), `raw_pc_disk`, `raw_pc_net`, `top_disk_proc`, `top_disk_kbps`, `top_io_debug`, `suggested_thresholds` (`pc_cpu`, `disk_kbps`, `net_kbps`), `agent_lease_reason`, `agent_lease_remaining_secs`, `cond1_pass` through `cond11_pass`, `live_agent_proc`, `live_gpu`, `live_download`, `live_mic_cam_active`, `live_mic_cam_app`, `live_pc_cpu`, `live_pc_disk`, `live_pc_net`, `cond7_text`, `spike_counter`, `spike_limit`, `power_request_active`, `power_mode`, `local_ip`, `mac_address`, `currency_symbol`, `co2_factor`, `history` (`agent_cpu`, `gpu`, `pc_cpu`, `pc_disk`, `pc_net` arrays), `top_processes` and `energy` (`cost_saved`, `kwh_saved`, `duration_secs`, `co2_saved`).
-
-</details>
 
 **curl**
 
@@ -659,109 +310,9 @@ In service mode, closing the GUI does not stop the watchdog; protection persists
 
 ---
 
-## <img src="assets/icons/leaf.svg" width="22" height="22" align="absmiddle" alt="" /> Energy tracking
-
-The **Energy & Cost Savings** tab measures real wall-clock standby durations (`before_sleep` to `after_sleep`) and calculates saved electricity, money and CO₂ across sleep sessions and monitor-off events. Filter by today, 7 days, this month, this year or all time.
-
-- **Configurable wattage & high tariff range:** Active Power (`W`), Monitor Power (`W`), Sleep Power (`W`) and Electricity Rate (`0.01` to `50,000` per kWh, supporting `₹9/kWh`+ and high-unit currencies).
-- **26 built-in currencies + Custom symbol:** Supports `INR (₹)`, `USD ($)`, `EUR (€)`, `GBP (£)`, `JPY (¥)`, `CAD (C$)`, `AUD (A$)`, `CHF`, `CNY`, `KRW`, `SGD`, `HKD`, `NZD`, `SEK`, `NOK`, `PLN`, `BRL`, `MXN`, `ZAR`, `AED`, `SAR`, `TRY`, `PHP`, `THB`, `VND`, `IDR`, plus any user-entered custom currency symbol or code.
-- **Daily Power Projections:** Shows live active vs display-off vs sleep draw, daily protected usage cost, and estimated daily / monthly / yearly savings right on the dashboard.
-- **Hardware Watt Calculator & AI Prompt Estimator:**
-  1. **Fetch System Specs (Windows, Linux & macOS) as Editable Color-Coded Bubbles:** Unprivileged cross-platform hardware detection scans OS/chassis type, motherboard/system model, CPU cores/threads, RAM module count/DDR type/MHz (`Win32_PhysicalMemory`, `lshw`, `system_profiler`), physical storage drive models & bus/media types (`MSFT_PhysicalDisk`/`NVMe`/`SATA`/`USB` via CIM on Windows, `lsblk`/`sysfs` on Linux, `SPNVMeDataType`/`SPSerialATADataType` on macOS), GPU & VRAM (`AdapterRAM`/registry 64-bit VRAM, `nvidia-smi`/DRM, `SPDisplaysDataType`), displays, Wi-Fi/LAN adapters, Bluetooth devices, audio/mic/USB DAC endpoints, USB peripherals, and motherboard/USB RGB controllers. Every category renders as distinct color-coded pills where you can click to edit, click `x` to remove unused items, or click `+ Add` to append custom hardware.
-  2. **Cabinet Fans, ARGB Lighting & Custom Distribution:** Specify unknown case/SMPS specs directly — SMPS wattage & 80+ efficiency, cabinet fan count, ARGB/RGB fan count, CPU cooler type (Air / 120–360mm AIO / Custom Loop), ARGB hubs/LED strips, monitor count/models/per-display watts, optional wall-meter override, quick-add chips, daily active/idle hours, and per-component idle watts (`CPU`, `GPU`, `Board/RAM/Fans/SSD`, `Extras`, `Sleep`).
-  3. **Zero-API AI Prompt Workflow:** Generates a copy-ready hardware prompt you can paste into any AI chat (ChatGPT, Claude, Gemini); paste the returned JSON reply directly into the app's input field to auto-apply watts, currency and electricity rate.
-- **Local storage:** Defaults start at 150 W active, 50 W display, 3 W sleep (`$0.15`/kWh). Recording can be toggled off anytime; data stays in local `energy_history.json`.
-
-**Regional carbon intensity.** Select a grid profile or enter a custom g/kWh value:
-
-| Profile | g CO₂ / kWh |
-|---|---|
-| US Average | 368 |
-| US California (CAMX) | 205 |
-| US Texas (ERCO) | 380 |
-| European Union | 230 |
-| United Kingdom | 148 |
-| Germany | 380 |
-| France | 52 |
-| India | 713 |
-| Australia | 510 |
-| Global Average | 436 |
-| Custom | user-defined |
-
-The desktop app and the remote dashboard both display savings and `co2_saved` using your configured currency symbol and grid factor.
-
----
-
-## <img src="assets/icons/search.svg" width="22" height="22" align="absmiddle" alt="" /> Block-reason history
-
-The **Block History** tab shows what prevented sleep:
-
-- **Top blockers leaderboard:** processes and conditions ranked by cumulative hold time (for example `Agent CPU: 2h 15m`).
-- **"Last Night" summary:** the overnight 12-hour window, with total blocked time, the dominant blocker and the timestamp sleep was reached.
-- **Event timeline:** start time, duration, primary condition and concurrent blockers per event.
-- **Export:** CSV or JSON in one click; clear anytime (`POST /api/history/clear`).
-- **Storage:** JSON Lines in `block_history.jsonl`, size-based rotation at a 5 MB cap, configurable retention (default 14 days).
-
----
-
-## <img src="assets/icons/activity.svg" width="22" height="22" align="absmiddle" alt="" /> Autonomous Power, Sleep & Media Diagnostic Engine
-
-The **Test & Report** tab runs an autonomous multi-phase diagnostic suite that validates sleep countdowns, tests audio render & microphone capture pipelines, inspects OS `DISPLAY` keep-awake assertions, ramps synthetic workload pressure, executes reverse sleep prevention tests, verifies revert pressure recovery, and profiles real-time watt drops.
-
-### Diagnostic Duration Presets:
-- **120 Seconds (2 Minutes) Rapid Diagnostic:** Fast verification of idle baseline, synthetic pressure, reverse sleep test, primary video stream keep-awake assertions, audio endpoints, and sleep triggers.
-- **300 Seconds (5 Minutes) Deep Precision Diagnostic [Recommended]:** Complete precision trace: idle baseline calibration, autonomous coding agent compilation & disk pressure, reverse sleep test, revert pressure recovery, dual-tab media playback, background microphone & audio endpoint isolation, driver assertion deep-dive, and full watt drop curve.
-
-### Automated Test Phases:
-1. **Pre-Flight Consent & Arming:** Requires hands off mouse and keyboard to observe natural system idle behavior. Guaranteed safe: does NOT physically black out screens or suspend your PC; it captures real system-level trigger events (`display_off_simulated` and `sleep_simulated`) and queries power assertions.
-2. **Baseline Idle & Calibration:** Verifies 0 human input, monitors baseline CPU/GPU/Disk activity, and tracks sleep countdown progression.
-3. **Synthetic Workload Pressure & Reverse Sleep Test:** Ramps controlled in-process synthetic pressure simulating an Autonomous AI Coding Agent (AST compilation bursts and scratch disk cache writes) and video rendering (Premiere Pro vector compute). Mid-phase, simulates an OS sleep request / zero-countdown condition and verifies that SmartGuard actively intercepts and refuses sleep, guaranteeing running builds and renders are never killed!
-4. **Revert Pressure & Recovery Check:** Terminates synthetic pressure and verifies that CPU/GPU drop back to baseline (<8%) and that the watchdog countdown resumes cleanly without orphaned threads or zombie locks.
-5. **Primary Media Stream Playback:** Automatically launches a 4K test video in your browser. Verifies whether CoreAudio/WASAPI render hooks and OS `DISPLAY` keep-awake requests activate. (Diagnoses why laptops sleep while watching movies!).
-6. **Secondary Background Media Stream:** Automatically opens a secondary background media stream (lofi radio) to test multi-stream audio mixing and background keep-awake retention.
-7. **Audio/Mic Release & Zombie Driver Check:** Tests audio pause/close. Verifies whether speakers and active microphone capture streams release cleanly without lingering zombie sleep locks.
-8. **Human Behavior vs Autonomous Agent Analysis & Synthesis:** Verifies that SmartGuard protects background agents purely via kernel process, CPU, and disk metrics without requiring artificial mouse jittering. Synthesizes sensor telemetry, classifies findings (`[CRITICAL]`, `[WARNING]`, `[OK]`), and generates an actionable Markdown report.
-
-### Why Laptops Sleep While Watching Movies:
-Many web browsers and media players fail to call Windows `SetThreadExecutionState(ES_DISPLAY_REQUIRED)` while streaming video passively. Because you are watching without touching the mouse or keyboard, Windows assumes you walked away and abruptly puts your laptop to sleep mid-movie! **Agent Power Guard's Smart Guard** monitors active CoreAudio/WASAPI render sessions and SMTC tokens directly at the kernel level, ensuring media playback keeps your screen and machine awake even when players fail to assert power requests.
-
-### Safe 1-Click GitHub Issue Reporting (Zero URL Length Limits):
-When the test completes, click **Report Issue on GitHub**:
-- The complete, unabridged Markdown diagnostic report (with detailed hardware profile, audio/mic devices, watt breakdown, reverse testing results, and second-by-second timeline) is **automatically copied to your OS clipboard** and saved to disk (`agent-power-guard-diagnostic.md`).
-- A safe, pre-formatted issue creation template opens in your browser (**no URL length errors, no PATs, and no API keys required**).
-- Simply press **Ctrl+V** (or **Cmd+V**) into the issue body to paste the complete diagnostic data! You can also copy the report directly via **Copy Diagnostic Report** or save it with **Save Report to File**.
-
----
-
-## <img src="assets/icons/bell.svg" width="22" height="22" align="absmiddle" alt="" /> Alerts, in-panel updates and uninstall
-
-The **Alerts & Updates** tab configures notifications, in-app software updates and uninstallation. **No notification channels are configured by default** (`ntfy`, Telegram and webhook fields start empty), and outbound requests go only to destinations you configure. Network calls run on a dedicated worker thread so the 1 Hz watchdog is never delayed.
-
-| Channel | Configuration |
-|---|---|
-| ntfy | ntfy.sh or a self-hosted server; optional authentication token |
-| Telegram | `bot_token` and `chat_id` (Telegram Bot API) |
-| Generic webhook | HTTP POST with a JSON payload (Discord, Slack, Home Assistant, custom servers) |
-
-| Event | Trigger |
-|---|---|
-| Sleep imminent | 30-second pre-sleep warning when all conditions pass |
-| Machine blocked long | One condition or agent holds the PC awake longer than N hours (default 2) |
-| Lease ended | An agent task or build lease concludes |
-| PC resumed | The system wakes from sleep |
-| Guard paused long | The master guard stayed disabled longer than N hours (default 2, configurable 1-24 h) |
-
-`POST /api/notify/test` sends a test notification to all configured channels.
-
-**In-panel updates (GitHub Releases API).** Uses GitHub's public `/releases` route to list all published versions with `[LATEST]` and `[INSTALLED]` badges. Clicking **Update Now** downloads the matching platform binary or installer in the background, prompts to **Install & Restart Now**, swaps portable executables cleanly (or runs the MSI installer) and updates the displayed version automatically — no manual browser download needed. Opt-in 24-hour background checking is also supported.
-
-**Built-in uninstaller.** Under **Software Management → Uninstall Software...**, you can cleanly disable startup tasks, remove the registered background service, optionally delete saved config/token/history files, and run the Windows MSI uninstaller or remove the portable binary.
-
----
-
 ## <img src="assets/icons/database.svg" width="22" height="22" align="absmiddle" alt="" /> Configuration and data files
 
-Agent Power Guard needs **zero mandatory environment variables**. All watchdog settings, thresholds, power profiles and the `ignored_processes` list are persisted automatically to `config.json`.
+Agent Power Guard needs **zero mandatory environment variables**. Everything is saved to `config.json`.
 
 | File | Purpose | Windows | Linux | macOS |
 |---|---|---|---|---|
@@ -773,7 +324,7 @@ Agent Power Guard needs **zero mandatory environment variables**. All watchdog s
 | Network item | Value |
 |---|---|
 | HTTP API and dashboard port | `49281` |
-| Bind address | `127.0.0.1` (LAN access is opt-in from the **Web & Mobile Remote** tab) |
+| Who may connect | Only this PC. Other devices get `403` until you allow them under **Phone and web** |
 | Wake relay port | passed as an argument (`agent-power-guard relay 49282` in the examples) |
 | Wake-on-LAN default | broadcast `255.255.255.255`, UDP port `9` |
 
@@ -784,11 +335,11 @@ Agent Power Guard needs **zero mandatory environment variables**. All watchdog s
 | Capability | Windows | Linux | macOS |
 |---|---|---|---|
 | System sleep | `SetSuspendState` (never disables wake events) | `systemctl suspend` | `pmset sleepnow` |
-| Wake locks (*Best Performance*) | Dedicated thread, `SetThreadExecutionState` | `systemd-inhibit` | `caffeinate -d -i` |
+| Staying awake | Dedicated thread, `SetThreadExecutionState` | `systemd-inhibit` | `caffeinate` |
 | Input idle | `GetLastInputInfo` | `xprintidle` / X11, Wayland D-Bus | `ioreg` (`HIDIdleTime`) |
 | Wake classification | `PowerRegisterSuspendResumeNotification` | Resume wall-clock jump + idle heuristic | Resume wall-clock jump + idle heuristic |
 | Display timeout | `powercfg` + `SendMessageTimeoutW` (`SC_MONITORPOWER`) + HDMI speaker check | `xset dpms` / Wayland DBus | `pmset displaysleep` |
-| GPU monitoring | Multi-adapter NVML (`nvml.dll` + board power) | DRM sysfs | IOAccelerator |
+| Graphics card (information only) | Multi-adapter NVML (`nvml.dll` + board power) | DRM sysfs | IOAccelerator |
 | Audio / media / meeting | CoreAudio render and capture RMS, WinRT SMTC, `ConsentStore` | PulseAudio / PipeWire | CoreAudio |
 | Network filtering | `GetIpForwardTable2` + `GetAdaptersAddresses` (default route) | `sysinfo` filtered NICs | `sysinfo` filtered NICs |
 | Autostart | Task Scheduler / Startup | `~/.config/autostart` | `~/Library/LaunchAgents` |
@@ -804,14 +355,19 @@ Agent Power Guard needs **zero mandatory environment variables**. All watchdog s
 ├── build-msi.ps1              builds the Windows MSI with WiX v3.14
 ├── generate-icon.ps1          regenerates assets\app.ico (Windows PowerShell, System.Drawing)
 ├── src/
-│   ├── app.rs                 binary entry point, UI, tray, web server, watchdog orchestrator
-│   ├── signal.rs              rolling-window signal conditioning, hysteresis, GPU baseline, mic signal classifier
-│   ├── intent.rs              operational modes, UserIntent state machine, blocker transparency, (i) Guide content
-│   ├── evaluator.rs           pure intent-aware decision evaluator and scenario replay tests
-│   ├── probes.rs              OS probes (CoreAudio/SMTC worker, wake-lock thread, wake classifier, NVML, NICs, tree sampler)
-│   ├── qr.rs                  dependency-free QR encoder (versions 1-10, EC L/M)
-│   ├── watt_calc.rs           custom watt distribution, 26 currencies, AI prompt generator & JSON parser
-│   └── main.rs                legacy single-module reference (superseded by src/app.rs)
+│   ├── app.rs                 start, settings, web server, command line, watchdog loop
+│   ├── evaluator.rs           the decision: screen off, sleep or stay awake (pure, with tests)
+│   ├── intent.rs              modes, reasons and the texts of the guide
+│   ├── signal.rs              tells a short burst from real work
+│   ├── probes.rs              what the system is doing: sound, calls, processes, network
+│   ├── jobs.rs                which programs do real work, agent sessions
+│   ├── agents.rs              connecting coding tools
+│   ├── advisor.rs             which programs could be ignored
+│   ├── display.rs             is the screen on, turning it off, the system's screen timer
+│   ├── diag.rs                self-test
+│   ├── watt_calc.rs           watts and currencies
+│   ├── qr.rs                  QR codes
+│   └── ui/                    the window: one file per page
 ├── assets/
 │   ├── dashboard.html         remote dashboard (single static file)
 │   ├── icons/*.svg            README SVG icons
@@ -862,15 +418,7 @@ bash packaging/build-macos-app.sh    # macOS: dist/AgentPowerGuard-macos-univers
 
 ## <img src="assets/icons/flask.svg" width="22" height="22" align="absmiddle" alt="" /> Development, CI and releases
 
-CI (`.github/workflows/ci.yml`) runs on pushes and pull requests to `main` (README, LICENSE and `.gitignore` changes are ignored) and on manual dispatch. On `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` it runs:
-
-```bash
-cargo check --target <target>
-cargo test --target <target>
-cargo build --release --target <target>
-```
-
-Unit tests cover the pure signal-conditioning filters (`src/signal.rs`), intent classification (`src/intent.rs`), scenario-replay tests and evaluator edge cases (`src/evaluator.rs`, `src/app.rs`), OS request/NIC/IPC-browser parsers (`src/probes.rs`), watt/currency/AI JSON helpers (`src/watt_calc.rs`) and QR encoding (`src/qr.rs`). CI does not build the Intel macOS target, run `clippy` or check formatting.
+CI (`.github/workflows/ci.yml`) runs the tests and a release build on Windows, Linux and macOS for every push and pull request to `main`. Started by hand, it also opens the app on every page and saves pictures of them, so that a change to the window can be looked at without building it.
 
 **Releases.** Pushing a tag matching `v*`, or running the workflow manually with `tag_name`, triggers `.github/workflows/release.yml`. It builds the Windows MSI and portable EXE, the Linux `.tar.gz` and `.deb`, and the macOS `aarch64` and `x86_64` archives plus the universal `.app` zip. It then generates `SHA256SUMS.txt` and publishes a GitHub Release. A code-signing step exists as a placeholder and does not sign anything yet.
 
@@ -879,7 +427,7 @@ Unit tests cover the pure signal-conditioning filters (`src/signal.rs`), intent 
 
 <br/>
 
-The version string is duplicated in `Cargo.toml`, `wix/main.wxs` (`Version="x.y.z.0"`), `packaging/macos/Info.plist`, `packaging/build-deb.sh`, and the winget, Scoop, Chocolatey, Homebrew and AUR manifests. `build-msi.ps1` reads `Cargo.toml` and falls back to `1.3.0`. Package-manager manifests also need real SHA-256 values after release checksums are published.
+The version is in `Cargo.toml`, `wix/main.wxs` (`Version="x.y.z.0"`), `packaging/macos/Info.plist`, and the winget, Scoop, Chocolatey, Homebrew and AUR manifests. The text of the release is in `RELEASE_NOTES.md`. Package-manager manifests also need real SHA-256 values after release checksums are published.
 
 </details>
 
@@ -887,19 +435,21 @@ The version string is duplicated in `Cargo.toml`, `wix/main.wxs` (`Version="x.y.
 
 ## <img src="assets/icons/lock.svg" width="22" height="22" align="absmiddle" alt="" /> Security
 
-- The API and dashboard bind to `127.0.0.1` by default. Enabling LAN access exposes the dashboard over plain HTTP; use a VPN or Tailscale Serve for access outside your LAN.
+- The port is open on all network addresses, but every request from another device is refused with `403` until you allow it under **Phone and web**. After that the page is reachable in your network over plain HTTP; use a VPN or Tailscale Serve for access outside your LAN.
 - Every `/api/*` request needs the 256-bit token. Treat `api_token.txt`, the pairing URL and the QR code as credentials: they grant control over sleep, leases and power modes.
 - `Host` validation protects against DNS rebinding, and cross-origin browser requests are rejected with `403` when LAN access is off (LAN mode permits authenticated fleet polling via CORS).
 - The dashboard keeps the token (and, if the peers API is unavailable, fleet peer tokens) in browser `localStorage`. Pair only browsers you trust.
-- On Windows the application embeds an `AsInvoker` manifest, so the GUI, CLI and background daemon launch without UAC prompts. Suspend (`SetSuspendState`) requests `SeShutdownPrivilege` as a standard user when local policy allows; `powercfg /requests` probing degrades to a **Probe Unavailable** badge when unprivileged rather than hiding errors.
-- **No telemetry.** Outbound requests go only to the notification destinations you configure and, if enabled, GitHub Releases.
+- On Windows the application embeds an `AsInvoker` manifest, so the GUI, CLI and background daemon launch without UAC prompts. Suspend (`SetSuspendState`) requests `SeShutdownPrivilege` as a standard user when local policy allows; `powercfg /requests` probing degrades to a **Probe Unavailable** badge when unprivileged.
+- **No telemetry.** Outbound requests go only to the notification services you set up, to GitHub for updates if you allow it, and to the model you choose for suggestions.
 - Release binaries are not signed with a paid code-signing certificate.
 
 ---
 
 ## <img src="assets/icons/stethoscope.svg" width="22" height="22" align="absmiddle" alt="" /> Troubleshooting
 
-**The machine never sleeps.** Open the app and look for the condition marked **BLOCKING SLEEP**; it shows the reason. The usual causes are a stuck power request (enable the override in condition 9), a background process matching the watch list (the defaults include broad names such as `code`, `node` and `git`), or a threshold that is too tight for your machine's idle noise. The **Block History** tab and the dashboard's **+ Ignore** button help identify and exclude false positives.
+**The PC never sleeps.** Look at the first sentence on the dashboard: it names the reason. Check that the mode is **Automatic**. If a program is named that should not count, press **Ignore** next to it. **History** shows what kept the PC awake while you were away. The **Self-test** checks all steps on your PC and writes a report.
+
+**The PC sleeps too early.** Connect your coding tool, or put the program on "Also watch these" under **What keeps it awake**.
 
 **Antivirus flags or removes the executable.** The app suspends the machine, acquires `SeShutdownPrivilege`, writes a startup entry and polls hardware and registry state. Those are legitimate for a power tool but look similar to suspicious behaviour to heuristic scanners, and the binary is not signed with a paid code-signing certificate. The project is open source and makes no network calls other than those you configure.
 
@@ -925,7 +475,7 @@ To add an exclusion for the install folder:
 
 **Wake-on-LAN doesn't work.** Check that it is enabled in both the BIOS/UEFI and the adapter properties, that Windows Fast Startup is disabled, and that the PC is on Ethernet rather than Wi-Fi. See [`docs/remote-wake.md`](docs/remote-wake.md).
 
-**Dashboard shows "Authentication Required".** Open the dashboard through the link or QR code from the **Web & Mobile Remote** tab, or paste the contents of `api_token.txt` into the token field.
+**The web page asks for a key.** Open it with the link or the QR code under **Phone and web**, or paste the key from there.
 
 ---
 
@@ -940,7 +490,7 @@ Bug reports, ideas and pull requests are very welcome.
 
 CI builds every pull request on Windows (x64), Linux (x86_64) and macOS (Apple Silicon).
 
-**Good first contributions:** new agent profiles, ignore-list defaults for noisy apps, Linux and macOS probe improvements, translations of the in-app guide, and packaging manifests.
+**Good first contributions:** rules for more programs in `jobs.rs`, more coding tools in `agents.rs`, Linux and macOS probe improvements, translations of the in-app guide, and packaging manifests.
 
 ---
 

@@ -11,6 +11,7 @@ use sysinfo::{Networks, System};
 use crate::intent::{
     MediaSessionSnapshot, PowerRequestOwner, PowerRequestSnapshot, WakeClassification,
 };
+use crate::jobs::{find_rule, JobKind, RunningJob};
 use crate::signal::{MicSignalClassifier, MicSignalState, ProbeHealth};
 
 #[cfg(windows)]
@@ -20,24 +21,42 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 // ============================================================================
-// 1. Dedicated OS Wake Lock Worker Thread (§6 Best Performance Mode)
+// 1. Wake lock on its own thread
 // ============================================================================
 
-/// Holds an OS-level wake lock (`SetThreadExecutionState` on Windows,
-/// `systemd-inhibit` / `caffeinate` on Unix) on a dedicated long-lived thread.
-/// Win32 execution-state flags are per-thread, so dedicating a thread guarantees
-/// they persist while `Best Performance` is enabled and clear cleanly on disable/exit.
+/// What to ask the system for. A job needs the PC but not the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WakeHold {
+    #[default]
+    None,
+    Pc,
+    PcAndScreen,
+}
+
+impl WakeHold {
+    pub fn new(pc: bool, screen: bool) -> Self {
+        match (pc, screen) {
+            (_, true) => Self::PcAndScreen,
+            (true, false) => Self::Pc,
+            (false, false) => Self::None,
+        }
+    }
+}
+
+/// Holds the system wake lock (`SetThreadExecutionState` on Windows, `caffeinate` on macOS,
+/// `systemd-inhibit` on Linux). On Windows the request belongs to the thread that made it, so it
+/// needs a thread that lives as long as the program.
 pub struct WakeLockController {
-    inner: Arc<(Mutex<(bool, bool)>, Condvar)>, // (desired_locked, shutdown)
+    inner: Arc<(Mutex<(WakeHold, bool)>, Condvar)>, // (wanted, shutdown)
 }
 
 impl WakeLockController {
     pub fn start() -> Self {
-        let pair = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let pair = Arc::new((Mutex::new((WakeHold::None, false)), Condvar::new()));
         let worker = Arc::clone(&pair);
 
         std::thread::spawn(move || {
-            let mut currently_locked = false;
+            let mut current = WakeHold::None;
             #[cfg(not(windows))]
             let mut child_guard: Option<std::process::Child> = None;
 
@@ -45,14 +64,14 @@ impl WakeLockController {
                 let (desired, shutdown) = {
                     let (lock, cvar) = &*worker;
                     let mut guard = lock.lock().unwrap();
-                    while guard.0 == currently_locked && !guard.1 {
+                    while guard.0 == current && !guard.1 {
                         guard = cvar.wait(guard).unwrap();
                     }
                     (guard.0, guard.1)
                 };
 
                 if shutdown {
-                    if currently_locked {
+                    if current != WakeHold::None {
                         #[cfg(windows)]
                         unsafe {
                             windows_sys::Win32::System::Power::SetThreadExecutionState(
@@ -68,53 +87,70 @@ impl WakeLockController {
                     break;
                 }
 
-                if desired != currently_locked {
+                if desired != current {
                     #[cfg(windows)]
                     unsafe {
                         use windows_sys::Win32::System::Power::{
                             SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
                             ES_SYSTEM_REQUIRED,
                         };
-                        if desired {
-                            SetThreadExecutionState(
-                                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
-                            );
-                        } else {
-                            SetThreadExecutionState(ES_CONTINUOUS);
-                        }
+                        SetThreadExecutionState(match desired {
+                            WakeHold::None => ES_CONTINUOUS,
+                            WakeHold::Pc => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
+                            WakeHold::PcAndScreen => {
+                                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                            }
+                        });
+                    }
+
+                    #[cfg(not(windows))]
+                    if let Some(mut c) = child_guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
                     }
 
                     #[cfg(target_os = "macos")]
                     {
-                        if desired {
-                            child_guard =
-                                Command::new("caffeinate").args(["-d", "-i"]).spawn().ok();
-                        } else if let Some(mut c) = child_guard.take() {
-                            let _ = c.kill();
-                            let _ = c.wait();
+                        let args: &[&str] = match desired {
+                            WakeHold::None => &[],
+                            WakeHold::Pc => &["-i"],
+                            WakeHold::PcAndScreen => &["-d", "-i"],
+                        };
+                        if !args.is_empty() {
+                            // `-w`: let go when this program ends, however it ends.
+                            child_guard = Command::new("caffeinate")
+                                .args(args)
+                                .args(["-w", &std::process::id().to_string()])
+                                .spawn()
+                                .ok();
                         }
                     }
 
                     #[cfg(target_os = "linux")]
                     {
-                        if desired {
+                        let what = match desired {
+                            WakeHold::None => "",
+                            WakeHold::Pc => "--what=sleep",
+                            WakeHold::PcAndScreen => "--what=idle:sleep:handle-lid-switch",
+                        };
+                        if !what.is_empty() {
                             child_guard = Command::new("systemd-inhibit")
                                 .args([
-                                    "--what=idle:sleep:handle-lid-switch",
-                                    "--who=AgentPowerGuard",
-                                    "--why=Best Performance mode locked awake",
-                                    "sleep",
-                                    "infinity",
+                                    what,
+                                    "--who=Agent Power Guard",
+                                    "--why=A job is running",
+                                    // Ends together with this program, however it ends.
+                                    "tail",
+                                    &format!("--pid={}", std::process::id()),
+                                    "-f",
+                                    "/dev/null",
                                 ])
                                 .spawn()
                                 .ok();
-                        } else if let Some(mut c) = child_guard.take() {
-                            let _ = c.kill();
-                            let _ = c.wait();
                         }
                     }
 
-                    currently_locked = desired;
+                    current = desired;
                 }
             }
         });
@@ -122,11 +158,11 @@ impl WakeLockController {
         Self { inner: pair }
     }
 
-    pub fn set_locked(&self, locked: bool) {
+    pub fn hold(&self, wanted: WakeHold) {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap();
-        if g.0 != locked {
-            g.0 = locked;
+        if g.0 != wanted {
+            g.0 = wanted;
             cvar.notify_one();
         }
     }
@@ -136,7 +172,7 @@ impl Drop for WakeLockController {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap();
-        g.0 = false;
+        g.0 = WakeHold::None;
         g.1 = true;
         cvar.notify_one();
     }
@@ -147,6 +183,7 @@ impl Drop for WakeLockController {
 // ============================================================================
 
 #[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct WakeEventTracker {
     last_auto_resume_epoch: AtomicU64,
     last_user_resume_epoch: AtomicU64,
@@ -753,7 +790,9 @@ pub fn query_os_power_requests_once() -> PowerRequestSnapshot {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         PowerRequestSnapshot {
-            health: ProbeHealth::Available,
+            health: ProbeHealth::Unavailable(
+                "This system does not list display requests".to_string(),
+            ),
             ..Default::default()
         }
     }
@@ -890,6 +929,7 @@ pub fn start_audio_media_worker() -> Arc<Mutex<AudioMediaReading>> {
                                                         if pid > 0 {
                                                             active_audio_pids.push(pid);
                                                             let exe = pid_exe_name_win(pid);
+                                                            snap.audible_apps.push(exe.clone());
                                                             if crate::intent::is_browser_process(
                                                                 &exe,
                                                             ) {
@@ -1114,12 +1154,15 @@ fn pid_exe_name_win(pid: u32) -> String {
 pub struct EnrichedProcessSummary {
     pub max_agent_cpu: f32,
     pub max_agent_proc: String,
+    pub running_job: Option<RunningJob>,
     pub max_dl_kbps: f32,
     pub max_dl_proc: String,
     pub attributed_disk_kbps: f32,
     pub top_disk_proc: String,
     pub top_disk_kbps: f32,
     pub self_cpu_norm: f32,
+    /// Used by the programs on the person's own ignore list.
+    pub ignored_cpu_norm: f32,
     pub lease_tree_cpu: f32,
     pub lease_tree_disk_kbps: f32,
     pub holder_render_audio_active: bool,
@@ -1141,6 +1184,65 @@ pub struct ProcessSampleRow {
     pub is_ignored: bool,
 }
 
+/// The ignore list holds program names without ".exe", in lower case.
+pub fn is_ignored_app(name: &str, ignored_apps: &[String]) -> bool {
+    !ignored_apps.is_empty() && ignored_apps.contains(&crate::jobs::program_stem(name))
+}
+
+/// What these start has nothing to do with them.
+fn starts_other_programs(name: &str) -> bool {
+    [
+        "explorer",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "windowsterminal",
+        "conhost",
+        "bash",
+        "zsh",
+        "sh",
+        "steam",
+        "finder",
+        "gnome-shell",
+        "plasmashell",
+        "systemd",
+        "launchd",
+    ]
+    .contains(&crate::jobs::program_stem(name).as_str())
+}
+
+/// Removes everything an ignored program does from the screen, sound and microphone readings.
+pub fn drop_ignored_apps(
+    ignored_apps: &[String],
+    media: &mut MediaSessionSnapshot,
+    requests: &mut PowerRequestSnapshot,
+) {
+    if ignored_apps.is_empty() {
+        return;
+    }
+    let ignored = |name: &str| is_ignored_app(name, ignored_apps);
+    let before = requests.owners.len();
+    requests.owners.retain(|o| !ignored(&o.name));
+    if requests.owners.len() != before {
+        requests.display_active = requests.owners.iter().any(|o| o.category == "DISPLAY");
+        requests.system_active = requests.owners.iter().any(|o| o.category == "SYSTEM");
+    }
+    media.audible_apps.retain(|a| !ignored(a));
+    if ignored(&media.render_app) {
+        media.render_app = media.audible_apps.first().cloned().unwrap_or_default();
+        if media.audible_apps.is_empty() {
+            media.render_active = false;
+            media.browser_audio_active = false;
+            media.monitor_speaker_active = false;
+        }
+    }
+    if ignored(&media.smtc_app) {
+        media.smtc_playing = false;
+        media.smtc_app.clear();
+        media.smtc_title.clear();
+    }
+}
+
 const IDE_SHELL_HOSTS: &[&str] = &[
     "code.exe",
     "code",
@@ -1158,15 +1260,26 @@ fn is_ide_shell_host(lower_name: &str) -> bool {
     IDE_SHELL_HOSTS.iter().any(|s| lower_name == *s)
 }
 
+/// How known jobs are recognised (see `jobs.rs`).
+#[derive(Debug, Clone, Default)]
+pub struct JobSettings {
+    pub enabled: bool,
+    pub user_cpu_pct: f32,
+    /// Programs that asked the system not to sleep, lower case. They count as a job while busy.
+    pub asked_to_stay_awake: Vec<String>,
+}
+
 pub fn sample_processes_enriched(
     sys: &System,
     agent_keywords: &[String],
     download_keywords: &[String],
     ignored_keywords: &[String],
+    ignored_apps: &[String],
     disk_noise_keywords: &[String],
     lease_pid: Option<u32>,
     active_audio_pids: &[u32],
     mic_holder_app: &str,
+    jobs: &JobSettings,
 ) -> EnrichedProcessSummary {
     let cores = sys.cpus().len().max(1) as f32;
     let self_pid = std::process::id();
@@ -1190,7 +1303,8 @@ pub fn sample_processes_enriched(
         let cpu_norm = proc_ref.cpu_usage() / cores;
         let du = proc_ref.disk_usage();
         let disk_kbps = (du.read_bytes.saturating_add(du.written_bytes)) as f32 / 1024.0;
-        let is_ignored = ignored_keywords.iter().any(|k| lower.contains(k));
+        let is_ignored = ignored_keywords.iter().any(|k| lower.contains(k))
+            || is_ignored_app(&lower, ignored_apps);
         let parent_pid = proc_ref.parent().map(|p| p.as_u32());
 
         if let Some(pp) = parent_pid {
@@ -1211,6 +1325,25 @@ pub fn sample_processes_enriched(
     }
 
     let self_cpu_norm = nodes.get(&self_pid).map(|n| n.cpu_norm).unwrap_or(0.0);
+
+    // An ignored program takes its helpers with it, for example the web part of a wallpaper.
+    let mut stack: Vec<u32> = nodes
+        .iter()
+        .filter(|(_, n)| is_ignored_app(&n.lower, ignored_apps) && !starts_other_programs(&n.lower))
+        .map(|(pid, _)| *pid)
+        .collect();
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut ignored_cpu_norm = 0.0f32;
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) || pid == self_pid {
+            continue;
+        }
+        if let Some(n) = nodes.get_mut(&pid) {
+            n.is_ignored = true;
+            ignored_cpu_norm += n.cpu_norm;
+        }
+        stack.extend(children.get(&pid).into_iter().flatten());
+    }
 
     // Helper: accumulate descendant CPU/disk excluding ignored & self
     let collect_subtree = |root_pid: u32, skip_root_shell: bool| -> (f32, f32, String) {
@@ -1249,6 +1382,7 @@ pub fn sample_processes_enriched(
 
     let mut max_agent_cpu = 0.0f32;
     let mut max_agent_proc = "None".to_string();
+    let mut running_job: Option<RunningJob> = None;
     let mut max_dl_kbps = 0.0f32;
     let mut max_dl_proc = "None".to_string();
     let mut attributed_disk_kbps = 0.0f32;
@@ -1299,6 +1433,33 @@ pub fn sample_processes_enriched(
             }
         }
 
+        // Known jobs, by what the program is and whether it is doing something
+        if jobs.enabled {
+            let kind = find_rule(&n.lower).map(|r| r.kind).or_else(|| {
+                jobs.asked_to_stay_awake
+                    .contains(&n.lower)
+                    .then_some(JobKind::Worker)
+            });
+            if let Some(kind) = kind {
+                let (cpu, disk, hottest) = collect_subtree(pid, is_ide_shell_host(&n.lower));
+                let busy = cpu >= kind.threshold_pct(cores, jobs.user_cpu_pct)
+                    || (kind == JobKind::OneShot && disk >= 50.0);
+                if busy && running_job.as_ref().is_none_or(|j| cpu > j.cpu_pct) {
+                    // Name the child that does the work when it is a program we know.
+                    let process = if find_rule(&hottest).is_some() {
+                        hottest
+                    } else {
+                        n.raw_name.clone()
+                    };
+                    running_job = Some(RunningJob {
+                        label: crate::jobs::friendly_name(&process),
+                        process,
+                        cpu_pct: cpu,
+                    });
+                }
+            }
+        }
+
         // Downloaders
         if download_keywords.iter().any(|k| n.lower.contains(k)) && n.disk_kbps > max_dl_kbps {
             max_dl_kbps = n.disk_kbps;
@@ -1345,12 +1506,14 @@ pub fn sample_processes_enriched(
     EnrichedProcessSummary {
         max_agent_cpu,
         max_agent_proc,
+        running_job,
         max_dl_kbps,
         max_dl_proc,
         attributed_disk_kbps,
         top_disk_proc,
         top_disk_kbps,
         self_cpu_norm,
+        ignored_cpu_norm,
         lease_tree_cpu,
         lease_tree_disk_kbps,
         holder_render_audio_active,
@@ -1362,6 +1525,41 @@ pub fn sample_processes_enriched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignored_apps_no_longer_hold_the_screen() {
+        let owner = |name: &str| PowerRequestOwner {
+            category: "DISPLAY".to_string(),
+            caller_type: "PROCESS".to_string(),
+            name: name.to_string(),
+        };
+        let ignored = vec!["wallpaper64".to_string()];
+        let mut media = MediaSessionSnapshot {
+            render_active: true,
+            render_app: "wallpaper64.exe".to_string(),
+            audible_apps: vec!["wallpaper64.exe".to_string()],
+            ..Default::default()
+        };
+        let mut req = PowerRequestSnapshot {
+            display_active: true,
+            owners: vec![owner("Wallpaper64.exe")],
+            ..Default::default()
+        };
+        drop_ignored_apps(&ignored, &mut media, &mut req);
+        assert!(!media.render_active && !req.display_active && req.owners.is_empty());
+
+        // Someone else is still heard and seen.
+        let mut media = MediaSessionSnapshot {
+            render_active: true,
+            render_app: "wallpaper64.exe".to_string(),
+            audible_apps: vec!["wallpaper64.exe".to_string(), "vlc.exe".to_string()],
+            ..Default::default()
+        };
+        req.owners = vec![owner("wallpaper64.exe"), owner("vlc.exe")];
+        drop_ignored_apps(&ignored, &mut media, &mut req);
+        assert!(media.render_active && req.display_active);
+        assert_eq!(media.render_app, "vlc.exe");
+    }
 
     #[test]
     fn test_browser_excluded_from_ipc_disk_attribution() {

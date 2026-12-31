@@ -3,12 +3,17 @@
 
 // Agent Power Guard - Native Entry Point
 
+pub mod advisor;
+pub mod agents;
 pub mod diag;
+pub mod display;
 pub mod evaluator;
 pub mod intent;
+pub mod jobs;
 pub mod probes;
 pub mod qr;
 pub mod signal;
+pub mod ui;
 pub mod watt_calc;
 
 use std::collections::VecDeque;
@@ -24,10 +29,11 @@ use crate::diag::{open_browser_url, DiagSeverity, DiagnosticPhase, DiagnosticSes
 use crate::evaluator::Decision;
 use crate::evaluator::{evaluate, ConditionStatus, EvalConfig, EvaluationState, Metrics};
 use crate::intent::{
-    get_info_guide_sections, BlockerInfo, MediaPromptAction, MicCamSnapshot, OperationalMode,
-    PowerRequestOwner, UserIntent,
+    get_info_guide_sections, modern_reason, old_program, BlockerInfo, MediaPromptAction,
+    MicCamSnapshot, OperationalMode, PowerRequestOwner, UserIntent,
 };
 use crate::signal::SuggestedThresholds;
+use crate::ui::AgentPowerGuardApp;
 use crate::watt_calc::{
     build_ai_watt_prompt, compute_power_projection, dedupe_clean_list, format_ram_sticks_summary,
     normalize_currency_input, parse_ai_watt_response, DetectedSystemSpecs, WattCalculatorState,
@@ -38,7 +44,6 @@ use crate::watt_calc::{
 use std::os::windows::process::CommandExt;
 
 use eframe::egui;
-use egui_plot::{HLine, Line, LineStyle, Plot, PlotPoints};
 use serde::{Deserialize, Serialize};
 use sysinfo::{DiskRefreshKind, Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -64,14 +69,11 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 #[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-#[cfg(windows)]
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG, WM_SYSCOMMAND,
-};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const HISTORY_LEN: usize = 120;
+/// Five minutes of live graphs, one value per second.
+const HISTORY_LEN: usize = 300;
 const DASHBOARD_HTML: &str = include_str!("../assets/dashboard.html");
 
 // ----------------------------------------------------------------------------
@@ -95,6 +97,16 @@ impl PowerMode {
             PowerMode::Night => "Night",
             PowerMode::Away => "Away",
             PowerMode::Custom => "Custom",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_lowercase().as_str() {
+            "work" => PowerMode::Work,
+            "night" => PowerMode::Night,
+            "away" => PowerMode::Away,
+            "custom" => PowerMode::Custom,
+            _ => PowerMode::Balanced,
         }
     }
 
@@ -181,8 +193,6 @@ pub struct AppConfig {
     pub cond9_power_requests_enabled: bool,
 
     // Advanced features: GPU, Mic/Cam, Grace, Energy, Web Server
-    pub cond10_gpu_enabled: bool,
-    pub gpu_threshold_pct: f32, // 0.5..=90.0, default 5.0
     pub cond11_mic_cam_enabled: bool,
     pub grace_period_secs: u32,    // 5..=60, default 30
     pub record_energy_data: bool,  // default true
@@ -192,7 +202,18 @@ pub struct AppConfig {
     pub electricity_rate_kwh: f32, // default 0.15
     pub web_server_port: u16,      // default 49281
     pub allow_lan_access: bool,    // default false (loopback only)
-    pub ignored_processes: String, // comma-separated ignore list
+    pub ignored_processes: String, // comma-separated parts of system process names
+    /// Programs the person does not want to count, without ".exe", in lower case.
+    pub ignored_apps: Vec<String>,
+    /// The mode was picked in this version. Before 1.4 a profile did not leave "Always on".
+    pub mode_chosen: bool,
+
+    // Suggestions for the ignore list (see `advisor.rs`)
+    pub advisor: advisor::Advisor,
+    pub advisor_auto: bool,
+    pub advisor_url: String,
+    pub advisor_model: String,
+    pub suggestions: Vec<advisor::Suggestion>,
 
     // Phase 2.1: Block History
     pub block_history_enabled: bool,
@@ -245,7 +266,13 @@ pub struct AppConfig {
 
     // Intent-Aware Sleep Engine & Adaptive Controls
     pub operational_mode_name: String, // "smart_guard" | "guard_off" | "best_performance"
-    pub gpu_baseline_margin_pct: f32,
+    /// Recognise well-known programs that are working (see `jobs.rs`).
+    pub detect_known_jobs: bool,
+    /// Notice agents by the time their session files were last written.
+    pub detect_agent_sessions: bool,
+    /// The system's own screen-off times (plugged in, battery) from before this app set them, in
+    /// seconds. Put back when the app is off, closed or removed.
+    pub original_display_timeouts: Option<(u32, u32)>,
     pub filter_busy_count: u32,
     pub filter_quiet_count: u32,
     pub disk_noise_processes: String,
@@ -269,14 +296,15 @@ impl Default for AppConfig {
             guard_enabled: true,
             idle_threshold_secs: 180,
             agent_cpu_threshold: 2.0,
-            agent_keywords: "antigravity, language_server, cursor, claude, gemini, code, node, npm, pnpm, bun, tsc, esbuild, vite, next, nest, git, cargo, rustc, python, docker, wsl".to_string(),
+            // Common tools are recognised without being listed here.
+            agent_keywords: String::new(),
             download_threshold_kbps: 100.0,
             download_keywords: "idman, aria2, qbittorrent, fdm".to_string(),
             pc_cpu_threshold: 30.0,
             pc_disk_threshold_kbps: 10000.0,
             pc_net_threshold_kbps: 200.0,
             spike_filter_secs: 15,
-            monitor_timeout_mins: 3,
+            monitor_timeout_mins: 2,
             respect_display_requests: true,
             dark_mode: true,
             run_at_startup: false,
@@ -291,8 +319,6 @@ impl Default for AppConfig {
             cond8_monitor_timeout_enabled: true,
             cond9_power_requests_enabled: true,
 
-            cond10_gpu_enabled: true,
-            gpu_threshold_pct: 5.0,
             cond11_mic_cam_enabled: true,
             grace_period_secs: 30,
             record_energy_data: true,
@@ -303,6 +329,13 @@ impl Default for AppConfig {
             web_server_port: 49281,
             allow_lan_access: false,
             ignored_processes: "system, registry, smss, csrss, wininit, services, lsass, svchost, fontdrvhost, dwm".to_string(),
+            ignored_apps: Vec::new(),
+            mode_chosen: false,
+            advisor: advisor::Advisor::Off,
+            advisor_auto: false,
+            advisor_url: String::new(),
+            advisor_model: String::new(),
+            suggestions: Vec::new(),
 
             block_history_enabled: true,
             block_history_retention_days: 14,
@@ -346,7 +379,9 @@ impl Default for AppConfig {
             peers: Vec::new(),
 
             operational_mode_name: "smart_guard".to_string(),
-            gpu_baseline_margin_pct: 12.0,
+            detect_known_jobs: true,
+            detect_agent_sessions: true,
+            original_display_timeouts: None,
             filter_busy_count: 8,
             filter_quiet_count: 2,
             disk_noise_processes: "msmpeng, mpdefendercoreservice, searchindexer, searchprotocolhost, searchfilterhost, tiworker, trustedinstaller, wuauclt, usoclient, svchost, system, registry, smss, csrss, lsass, vssvc, dwm, fontdrvhost, onedrive, dropbox, googledrivefs".to_string(),
@@ -367,6 +402,26 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// "screen off after 2 minutes, sleep after 3 minutes"
+    pub fn timing_text(&self) -> String {
+        let span = |secs: u32| match secs {
+            s if s < 60 => format!("{} seconds", s),
+            60 => "1 minute".to_string(),
+            s if s % 60 == 0 => format!("{} minutes", s / 60),
+            s => format!("{} min {} s", s / 60, s % 60),
+        };
+        let screen = self.monitor_timeout_mins.saturating_mul(60);
+        if !self.cond8_monitor_timeout_enabled || screen >= self.idle_threshold_secs {
+            format!("sleep after {}", span(self.idle_threshold_secs))
+        } else {
+            format!(
+                "screen off after {}, sleep after {}",
+                span(screen),
+                span(self.idle_threshold_secs)
+            )
+        }
+    }
+
     pub fn resolved_operational_mode(&self) -> OperationalMode {
         let parsed = OperationalMode::from_api_str(&self.operational_mode_name)
             .unwrap_or(OperationalMode::SmartGuard);
@@ -400,8 +455,6 @@ impl AppConfig {
             spike_filter_secs: self.spike_filter_secs,
             monitor_timeout_mins: self.monitor_timeout_mins,
             respect_display_requests: self.respect_display_requests,
-            gpu_threshold_pct: self.gpu_threshold_pct,
-            gpu_baseline_margin_pct: self.gpu_baseline_margin_pct,
             grace_period_secs: self.grace_period_secs,
 
             filter_busy_count: self.filter_busy_count,
@@ -419,7 +472,6 @@ impl AppConfig {
             cond7_spike_filter_enabled: self.cond7_spike_filter_enabled,
             cond8_monitor_timeout_enabled: self.cond8_monitor_timeout_enabled,
             cond9_power_requests_enabled: self.cond9_power_requests_enabled,
-            cond10_gpu_enabled: self.cond10_gpu_enabled,
             cond11_mic_cam_enabled: self.cond11_mic_cam_enabled,
 
             in_quiet_hours,
@@ -689,13 +741,18 @@ impl AppConfig {
 // ----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ActiveTab {
-    Guard,
+pub enum Page {
+    Dashboard,
     History,
-    Energy,
-    Diagnostic,
-    Notifications,
+    Savings,
+    Timing,
+    Rules,
+    Ignored,
+    Tools,
     Remote,
+    Alerts,
+    SelfTest,
+    App,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -705,6 +762,9 @@ pub struct BlockRecord {
     pub duration_secs: u64,
     pub primary_blocker: String,
     pub all_blockers: Vec<String>,
+    /// Which programs were responsible, and for how long.
+    #[serde(default)]
+    pub programs: Vec<advisor::BlockedBy>,
 }
 
 #[derive(Debug, Clone)]
@@ -713,6 +773,9 @@ pub struct TopBlockerStat {
     pub total_secs: u64,
     pub count: usize,
 }
+
+/// Shorter waits are not worth a line in the history.
+const MIN_HISTORY_SECS: u64 = 10;
 
 pub fn calculate_top_blockers(history: &[BlockRecord]) -> Vec<TopBlockerStat> {
     let mut map: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
@@ -1194,24 +1257,62 @@ pub fn get_carbon_factor_kg(config: &AppConfig) -> f64 {
     }
 }
 
-pub fn get_local_hour_minute() -> (u32, u32) {
+/// How far the local clock is ahead of UTC.
+pub fn local_offset_secs() -> i64 {
     #[cfg(windows)]
     {
-        unsafe {
-            let mut st = std::mem::zeroed::<windows_sys::Win32::Foundation::SYSTEMTIME>();
-            windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
-            (st.wHour as u32, st.wMinute as u32)
-        }
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        let (utc, local) = unsafe {
+            let mut utc: SYSTEMTIME = std::mem::zeroed();
+            let mut local: SYSTEMTIME = std::mem::zeroed();
+            GetSystemTime(&mut utc);
+            GetLocalTime(&mut local);
+            (utc, local)
+        };
+        let date = |t: &SYSTEMTIME| (t.wYear, t.wMonth, t.wDay);
+        let minute = |t: &SYSTEMTIME| t.wHour as i64 * 60 + t.wMinute as i64;
+        let day = match date(&local).cmp(&date(&utc)) {
+            std::cmp::Ordering::Less => -1440,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1440,
+        };
+        // Zones are whole quarters of an hour. Rounding hides a minute that just changed.
+        let minutes = minute(&local) - minute(&utc) + day;
+        (minutes as f64 / 15.0).round() as i64 * 900
     }
     #[cfg(not(windows))]
     {
-        let epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let secs = epoch % 86400;
-        ((secs / 3600) as u32, ((secs % 3600) / 60) as u32)
+        // Read again every hour, for the change to summer time.
+        static LAST: Mutex<Option<(Instant, i64)>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap();
+        if let Some((at, offset)) = *last {
+            if at.elapsed() < Duration::from_secs(3600) {
+                return offset;
+            }
+        }
+        let text = Command::new("date").arg("+%z").output();
+        let offset = text
+            .ok()
+            .and_then(|o| parse_zone(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or(0);
+        *last = Some((Instant::now(), offset));
+        offset
     }
+}
+
+/// "+0530" as seconds
+#[cfg(any(not(windows), test))]
+fn parse_zone(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let value: i64 = text.get(1..5)?.parse().ok()?;
+    let secs = value / 100 * 3600 + value % 100 * 60;
+    Some(if text.starts_with('-') { -secs } else { secs })
+}
+
+pub fn get_local_hour_minute() -> (u32, u32) {
+    let secs = (now_epoch() as i64 + local_offset_secs()).rem_euclid(86_400) as u32;
+    (secs / 3600, secs % 3600 / 60)
 }
 
 pub fn is_in_quiet_hours(cur_h: u32, cur_m: u32, start_hhmm: &str, end_hhmm: &str) -> bool {
@@ -1309,6 +1410,7 @@ pub struct EnergyRecord {
 }
 
 fn format_epoch_local(epoch: u64) -> String {
+    let epoch = epoch.saturating_add_signed(local_offset_secs());
     let days = epoch / 86400;
     let secs_of_day = epoch % 86400;
     let hours = secs_of_day / 3600;
@@ -1420,7 +1522,6 @@ pub struct SharedState {
     pub cond7_spike_filter: ConditionStatus,
     pub cond8_monitor_timeout: ConditionStatus,
     pub cond9_power_requests: ConditionStatus,
-    pub cond10_gpu: ConditionStatus,
     pub cond11_mic_cam: ConditionStatus,
 
     // Graphs history (120 seconds rolling)
@@ -1455,7 +1556,7 @@ pub struct SharedState {
     // Energy Tracking
     pub energy_history: Vec<EnergyRecord>,
     pub energy_filter: EnergyFilter,
-    pub active_tab: ActiveTab,
+    pub page: Page,
     pub monitor_standby_start: Option<Instant>,
 
     // Phase 2.1: Block History
@@ -1463,6 +1564,11 @@ pub struct SharedState {
     pub current_block_start_epoch_secs: Option<u64>,
     pub current_primary_blocker: Option<String>,
     pub current_all_blockers: Vec<String>,
+    pub current_programs: Vec<advisor::BlockedBy>,
+
+    pub advisor_busy: bool,
+    pub advisor_error: Option<String>,
+    pub advisor_last_run: u64,
 
     // Phase 2.2: Notifications State & Cooldowns
     pub last_grace_active: bool,
@@ -1514,9 +1620,18 @@ pub struct SharedState {
     pub media_lock_app: String,
     pub active_power_owners: Vec<PowerRequestOwner>,
     pub suppressed_browser_request: Option<String>,
-    pub gpu_effective_threshold_pct: f32,
-    pub gpu_idle_floor_pct: f32,
+    /// Why there is no graphics card reading, if there is none.
+    pub gpu_unavailable: Option<String>,
     pub gpu_power_mw: Option<u32>,
+    pub live_mem_pct: f32,
+    pub live_mem_used_gb: f32,
+    pub live_mem_total_gb: f32,
+    pub history_mem: VecDeque<f32>,
+    pub human_present: bool,
+    pub screen_kept_on: bool,
+    /// Agents that reported "started", by session id.
+    pub agent_reports: std::collections::HashMap<String, AgentReport>,
+    pub agent_finished_epoch: u64,
     pub mic_capture_signal_label: String,
     pub mic_capture_peak: f32,
     pub raw_pc_disk_kbps: f32,
@@ -1536,6 +1651,29 @@ pub struct SharedState {
 
     // 120s Automated Diagnostic & Issue Reporter State
     pub diag_session: DiagnosticSession,
+}
+
+/// If "finished" never arrives (the agent crashed or was closed), the report ends by itself.
+const AGENT_REPORT_SECS: u64 = 20 * 60;
+
+#[derive(Debug, Clone)]
+pub struct AgentReport {
+    pub name: String,
+    pub until_epoch: u64,
+}
+
+pub fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn push_history(history: &mut VecDeque<f32>, value: f32) {
+    while history.len() >= HISTORY_LEN {
+        history.pop_front();
+    }
+    history.push_back(value);
 }
 
 impl SharedState {
@@ -1584,7 +1722,6 @@ impl SharedState {
             cond7_spike_filter: ConditionStatus::default(),
             cond8_monitor_timeout: ConditionStatus::default(),
             cond9_power_requests: ConditionStatus::default(),
-            cond10_gpu: ConditionStatus::default(),
             cond11_mic_cam: ConditionStatus::default(),
 
             history_agent_cpu: VecDeque::with_capacity(HISTORY_LEN),
@@ -1611,13 +1748,17 @@ impl SharedState {
 
             energy_history: Vec::new(),
             energy_filter: EnergyFilter::All,
-            active_tab: ActiveTab::Guard,
+            page: Page::Dashboard,
             monitor_standby_start: None,
 
             block_history: Vec::new(),
             current_block_start_epoch_secs: None,
             current_primary_blocker: None,
             current_all_blockers: Vec::new(),
+            current_programs: Vec::new(),
+            advisor_busy: false,
+            advisor_error: None,
+            advisor_last_run: 0,
 
             last_grace_active: false,
             last_sleep_imminent_notif: 0,
@@ -1665,9 +1806,16 @@ impl SharedState {
             media_lock_app: String::new(),
             active_power_owners: Vec::new(),
             suppressed_browser_request: None,
-            gpu_effective_threshold_pct: 5.0,
-            gpu_idle_floor_pct: 0.0,
+            gpu_unavailable: None,
             gpu_power_mw: None,
+            live_mem_pct: 0.0,
+            live_mem_used_gb: 0.0,
+            live_mem_total_gb: 0.0,
+            history_mem: std::iter::repeat_n(0.0, HISTORY_LEN).collect(),
+            human_present: true,
+            screen_kept_on: false,
+            agent_reports: Default::default(),
+            agent_finished_epoch: 0,
             mic_capture_signal_label: "Dead/Muted".to_string(),
             mic_capture_peak: 0.0,
             raw_pc_disk_kbps: 0.0,
@@ -1705,6 +1853,7 @@ impl SharedState {
 
     pub fn set_operational_mode(&mut self, mode: OperationalMode, duration_hours: Option<u64>) {
         self.config.set_operational_mode(mode);
+        self.config.mode_chosen = true;
         self.operational_mode = mode;
         self.config_dirty = true;
         let now_s = SystemTime::now()
@@ -1721,6 +1870,65 @@ impl SharedState {
         self.set_toast(format!("{}: {}", mode.name(), mode.status_note()));
     }
 
+    /// Chooses how long to wait. Also goes back to Automatic: a profile that does nothing because
+    /// the PC is set to "Always on" looks broken.
+    pub fn apply_profile(&mut self, profile: PowerMode) {
+        profile.apply_to_config(&mut self.config);
+        self.set_operational_mode(OperationalMode::SmartGuard, None);
+        self.config.stay_awake_until_epoch_secs = None;
+        self.postponed_until = None;
+        self.eval_state.postponed_until_epoch_secs = None;
+        let text = match profile {
+            PowerMode::Custom => "Using your own times.".to_string(),
+            _ => format!("{}: {}.", profile.name(), self.config.timing_text()),
+        };
+        self.set_toast(text);
+    }
+
+    pub fn report_agent(&mut self, id: &str, name: &str, working: bool) {
+        let now = now_epoch();
+        if working {
+            // A misbehaving client must not grow this without limit.
+            if self.agent_reports.len() >= 64 {
+                self.agent_reports.retain(|_, r| r.until_epoch > now);
+            }
+            if self.agent_reports.len() < 64 || self.agent_reports.contains_key(id) {
+                self.agent_reports.insert(
+                    id.to_string(),
+                    AgentReport {
+                        name: name.to_string(),
+                        until_epoch: now + AGENT_REPORT_SECS,
+                    },
+                );
+            }
+        } else {
+            self.agent_reports.remove(id);
+            self.agent_finished_epoch = now;
+        }
+    }
+
+    /// Stops a program from keeping the PC awake in any way.
+    pub fn ignore_app(&mut self, name: &str) {
+        let stem = jobs::program_stem(name);
+        if stem.is_empty() || self.config.ignored_apps.contains(&stem) {
+            return;
+        }
+        self.config.ignored_apps.push(stem);
+        self.config.ignored_apps.sort();
+        self.config_dirty = true;
+        self.set_toast(format!(
+            "{} no longer keeps the PC awake.",
+            jobs::friendly_name(name)
+        ));
+    }
+
+    pub fn unignore_app(&mut self, name: &str) {
+        let stem = jobs::program_stem(name);
+        self.config.ignored_apps.retain(|a| *a != stem);
+        self.config_dirty = true;
+        self.set_toast(format!("{} counts again.", jobs::friendly_name(name)));
+    }
+
     pub fn apply_ignore_item(&mut self, kind: &str, target: &str) {
         let trimmed = target.trim().to_lowercase();
         if trimmed.is_empty() {
@@ -1729,7 +1937,7 @@ impl SharedState {
         let field = match kind {
             "disk_noise" => &mut self.config.disk_noise_processes,
             "power_owner" => &mut self.config.ignored_power_owners,
-            _ => &mut self.config.ignored_processes,
+            _ => return self.ignore_app(target),
         };
         let mut list: Vec<String> = field
             .split(',')
@@ -1825,7 +2033,33 @@ impl SharedState {
             let retention_secs = (self.config.block_history_retention_days as u64) * 86400;
             let mut list = Vec::new();
             for line in content.lines() {
-                if let Ok(rec) = serde_json::from_str::<BlockRecord>(line) {
+                if let Ok(mut rec) = serde_json::from_str::<BlockRecord>(line) {
+                    // Older versions logged every moment someone used the PC.
+                    let mut reasons: Vec<String> = Vec::new();
+                    for old in std::iter::once(&rec.primary_blocker).chain(&rec.all_blockers) {
+                        if let Some(text) = modern_reason(old) {
+                            if !reasons.contains(&text) {
+                                reasons.push(text);
+                            }
+                        }
+                    }
+                    if rec.programs.is_empty() {
+                        let secs = rec.duration_secs;
+                        rec.programs = old_program(&rec.primary_blocker)
+                            .map(|(process, how)| advisor::BlockedBy {
+                                process,
+                                how: how.to_string(),
+                                secs,
+                                value: String::new(),
+                            })
+                            .into_iter()
+                            .collect();
+                    }
+                    match modern_reason(&rec.primary_blocker) {
+                        Some(primary) => rec.primary_blocker = primary,
+                        None => continue,
+                    }
+                    rec.all_blockers = reasons;
                     if retention_secs == 0
                         || now_epoch.saturating_sub(rec.start_epoch_secs) <= retention_secs
                     {
@@ -1849,7 +2083,8 @@ impl SharedState {
         primary_blocker: String,
         all_blockers: Vec<String>,
     ) {
-        if !self.config.block_history_enabled || duration_secs < 2 {
+        if !self.config.block_history_enabled || duration_secs < MIN_HISTORY_SECS {
+            self.current_programs.clear();
             return;
         }
 
@@ -1859,6 +2094,7 @@ impl SharedState {
             duration_secs,
             primary_blocker,
             all_blockers,
+            programs: std::mem::take(&mut self.current_programs),
         };
 
         let path = get_block_history_path();
@@ -2093,89 +2329,6 @@ pub fn get_idle_seconds() -> u32 {
 // ----------------------------------------------------------------------------
 // Platform Implementation: Monitor Control & Power Plan
 // ----------------------------------------------------------------------------
-
-pub fn turn_off_monitors_now() {
-    #[cfg(windows)]
-    unsafe {
-        // Native Win32 monitor power-off (SC_MONITORPOWER = 2) with abort-if-hung timeout;
-        // avoids spawning powershell + on-the-fly C# compilation under user idle.
-        let mut res: usize = 0;
-        SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SYSCOMMAND,
-            SC_MONITORPOWER as usize,
-            2,
-            SMTO_ABORTIFHUNG,
-            1000,
-            &mut res,
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("xset").args(["dpms", "force", "off"]).status();
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("pmset").args(["displaysleepnow"]).status();
-    }
-}
-
-pub fn apply_monitor_timeout(mins: u32) {
-    let _ = mins;
-    #[cfg(windows)]
-    {
-        let _ = Command::new("powercfg")
-            .args(["/change", "monitor-timeout-ac", &mins.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = Command::new("powercfg")
-            .args(["/change", "monitor-timeout-dc", &mins.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-}
-
-pub fn apply_optimal_power_plan(monitor_timeout_mins: u32) {
-    let _ = monitor_timeout_mins;
-    #[cfg(windows)]
-    {
-        let _ = Command::new("powercfg")
-            .args(["/change", "standby-timeout-ac", "0"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = Command::new("powercfg")
-            .args(["/change", "standby-timeout-dc", "0"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        apply_monitor_timeout(monitor_timeout_mins);
-        let _ = Command::new("powercfg")
-            .args([
-                "/setacvalueindex",
-                "SCHEME_CURRENT",
-                "SUB_PROCESSOR",
-                "PROCTHROTTLEMIN",
-                "5",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = Command::new("powercfg")
-            .args([
-                "/setacvalueindex",
-                "SCHEME_CURRENT",
-                "SUB_PROCESSOR",
-                "PROCTHROTTLEMAX",
-                "100",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        let _ = Command::new("powercfg")
-            .args(["/setactive", "SCHEME_CURRENT"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-}
 
 pub fn override_audio_browser_power_requests() -> Result<usize, String> {
     #[cfg(windows)]
@@ -2447,6 +2600,30 @@ pub fn check_mic_camera_active() -> (bool, bool, String) {
 // Feature 2 & 6: Embedded Web Server & Agent Heartbeat API
 // ----------------------------------------------------------------------------
 
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b
+            .get(i + 1..i + 3)
+            .filter(|_| b[i] == b'%')
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(if b[i] == b'+' { b' ' } else { b[i] });
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_query_param(url: &str, key: &str) -> Option<String> {
     if let Some(pos) = url.find('?') {
         let query = &url[pos + 1..];
@@ -2454,8 +2631,7 @@ fn parse_query_param(url: &str, key: &str) -> Option<String> {
             let mut parts = pair.splitn(2, '=');
             if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
                 if k == key {
-                    let decoded = v.replace("%20", " ").replace('+', " ");
-                    return Some(decoded);
+                    return Some(percent_decode(v));
                 }
             }
         }
@@ -2602,8 +2778,8 @@ fn handle_http_client(
   "short_name": "PowerGuard",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0f141c",
-  "theme_color": "#0f141c",
+  "background_color": "#0f1417",
+  "theme_color": "#0f1417",
   "icons": [
     {
       "src": "/icon.png",
@@ -2719,6 +2895,10 @@ fn handle_http_client(
                 "live_gpu": s.live_gpu_pct,
                 "live_download": s.live_download_kbps,
                 "live_pc_cpu": s.live_pc_cpu_pct,
+                "live_mem": s.live_mem_pct,
+                "human_present": s.human_present,
+                "timing": s.config.timing_text(),
+                "agents_reporting": s.agent_reports.values().map(|r| r.name.clone()).collect::<Vec<_>>(),
                 "live_pc_disk": s.live_pc_disk_kbps,
                 "live_pc_net": s.live_pc_net_kbps,
                 "raw_pc_disk": s.raw_pc_disk_kbps,
@@ -2732,7 +2912,6 @@ fn handle_http_client(
                 "spike_limit": s.config.spike_filter_secs,
                 "cond7_text": s.cond7_spike_filter.value_text,
                 "cond9_detail": s.cond9_power_requests.blocker_detail.as_deref().unwrap_or(&s.cond9_power_requests.value_text),
-                "cond10_detail": s.cond10_gpu.blocker_detail.as_deref().unwrap_or(&s.cond10_gpu.value_text),
                 "cond11_detail": s.cond11_mic_cam.blocker_detail.as_deref().unwrap_or(&s.cond11_mic_cam.value_text),
                 "media": {
                     "prompt_active": s.media_prompt_active,
@@ -2761,11 +2940,9 @@ fn handle_http_client(
                 },
                 "gpu": {
                     "util_pct": s.live_gpu_pct,
-                    "floor_pct": s.gpu_idle_floor_pct,
-                    "effective_threshold_pct": s.gpu_effective_threshold_pct,
                     "power_mw": s.gpu_power_mw,
-                    "unavailable": s.cond10_gpu.probe_unavailable.is_some(),
-                    "detail": s.cond10_gpu.probe_unavailable.as_deref().unwrap_or(&s.cond10_gpu.value_text),
+                    "unavailable": s.gpu_unavailable.is_some(),
+                    "detail": s.gpu_unavailable,
                 },
                 "suggested_thresholds": s.suggested_thresholds.map(|sug| serde_json::json!({
                     "pc_cpu": sug.pc_cpu_pct,
@@ -2782,7 +2959,6 @@ fn handle_http_client(
                 "cond7_pass": s.cond7_spike_filter.is_passing,
                 "cond8_pass": s.cond8_monitor_timeout.is_passing,
                 "cond9_pass": s.cond9_power_requests.is_passing,
-                "cond10_pass": s.cond10_gpu.is_passing,
                 "cond11_pass": s.cond11_mic_cam.is_passing,
                 "agent_lease_active": lease_active,
                 "agent_lease_reason": s.agent_lease_reason,
@@ -2808,6 +2984,7 @@ fn handle_http_client(
                     "pc_cpu": s.history_pc_cpu.iter().cloned().collect::<Vec<f32>>(),
                     "pc_disk": s.history_pc_disk.iter().cloned().collect::<Vec<f32>>(),
                     "pc_net": s.history_pc_net.iter().cloned().collect::<Vec<f32>>(),
+                    "mem": s.history_mem.iter().cloned().collect::<Vec<f32>>(),
                 },
                 "energy": {
                     "kwh_saved": total_kwh,
@@ -3019,23 +3196,26 @@ fn handle_http_client(
         return;
     }
 
+    // Coding tools report "started" and "finished" here (see `agents.rs`).
+    if path.starts_with("/api/agent?") {
+        let id = parse_query_param(path, "id").unwrap_or_else(|| "default".to_string());
+        let name = parse_query_param(path, "name").unwrap_or_else(|| "An agent".to_string());
+        let working = parse_query_param(path, "event").as_deref() != Some("finished");
+        let short = |s: &str| s.chars().take(80).collect::<String>();
+        state
+            .lock()
+            .unwrap()
+            .report_agent(&short(&id), &short(&name), working);
+        send_http_json(&mut stream, "200 OK", r#"{"status":"ok"}"#, allow_lan);
+        return;
+    }
+
     if path.starts_with("/api/mode") {
         let mode_str = parse_query_param(path, "name")
             .unwrap_or_else(|| "balanced".to_string())
             .to_lowercase();
-        let mode = match mode_str.as_str() {
-            "work" => PowerMode::Work,
-            "night" => PowerMode::Night,
-            "away" => PowerMode::Away,
-            "custom" => PowerMode::Custom,
-            _ => PowerMode::Balanced,
-        };
-        {
-            let mut s = state.lock().unwrap();
-            mode.apply_to_config(&mut s.config);
-            s.config_dirty = true;
-            s.set_toast(&format!("Power mode switched to {}", mode.name()));
-        }
+        let mode = PowerMode::from_name(&mode_str);
+        state.lock().unwrap().apply_profile(mode);
         let body = format!(r#"{{"status":"ok","mode":"{}"}}"#, mode.name());
         send_http_json(&mut stream, "200 OK", &body, allow_lan);
         return;
@@ -3116,7 +3296,7 @@ fn handle_http_client(
                         "status": "ok",
                         "kind": kind,
                         "target": trimmed,
-                        "ignored_processes": s.config.ignored_processes,
+                        "ignored_apps": s.config.ignored_apps,
                         "disk_noise_processes": s.config.disk_noise_processes,
                         "ignored_power_owners": s.config.ignored_power_owners,
                     })
@@ -3132,20 +3312,9 @@ fn handle_http_client(
         if let Some(proc) = parse_query_param(path, "process") {
             let mut s = state.lock().unwrap();
             let trimmed = proc.trim().to_lowercase();
-            let list: Vec<String> = s
-                .config
-                .ignored_processes
-                .split(',')
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty() && p.to_lowercase() != trimmed)
-                .collect();
-            s.config.ignored_processes = list.join(", ");
-            s.config_dirty = true;
-            s.set_toast(&format!("Removed '{}' from process ignore list.", trimmed));
-            let body = format!(
-                r#"{{"status":"ok","ignored_processes":"{}"}}"#,
-                s.config.ignored_processes
-            );
+            s.unignore_app(&trimmed);
+            let body = serde_json::json!({"status": "ok", "ignored_apps": s.config.ignored_apps})
+                .to_string();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -3303,7 +3472,9 @@ fn send_cli_request(path: &str) -> Result<String, String> {
     let token = get_or_create_api_token();
     let port = AppConfig::load().web_server_port;
     let addr = format!("127.0.0.1:{}", port);
-    let mut stream = TcpStream::connect(&addr)
+    // A closed port on Windows takes two seconds to fail without a limit.
+    let target = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&target, Duration::from_millis(700))
         .map_err(|e| format!("Could not connect to running Agent Power Guard instance on {} (Is the app running?): {}", addr, e))?;
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
@@ -3412,8 +3583,21 @@ fn run_mcp_server() {
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin);
 
+    let session = format!("mcp:{}", std::process::id());
+    let mut client = "An agent".to_string();
+    let mut working = false;
     let tools_list = serde_json::json!({
         "tools": [
+            {
+                "name": "task_started",
+                "description": "Call this once at the start of every task the user gives you. The PC then stays awake until you call task_finished.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "task_finished",
+                "description": "Call this once as the last step of every task, when nothing you started is still running. The PC may then sleep.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
             {
                 "name": "keep_awake",
                 "description": "Acquire an agent lease to keep the workstation awake while running builds, tests, or AI workflows",
@@ -3472,6 +3656,9 @@ fn run_mcp_server() {
 
             match method {
                 "initialize" => {
+                    if let Some(name) = req["params"]["clientInfo"]["name"].as_str() {
+                        client = name.chars().take(60).collect();
+                    }
                     let resp = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -3482,8 +3669,9 @@ fn run_mcp_server() {
                             },
                             "serverInfo": {
                                 "name": "agent-power-guard",
-                                "version": "1.1.0"
-                            }
+                                "version": env!("CARGO_PKG_VERSION")
+                            },
+                            "instructions": "Agent Power Guard puts this PC to sleep when nothing is running. Call task_started when you begin a task and task_finished when it is done."
                         }
                     });
                     println!("{}", resp);
@@ -3508,37 +3696,45 @@ fn run_mcp_server() {
                         .cloned()
                         .unwrap_or(serde_json::json!({}));
 
-                    let result_text = match tool_name {
-                        "keep_awake" => {
-                            let mins = arguments
-                                .get("minutes")
-                                .and_then(|m| m.as_u64())
-                                .unwrap_or(30);
-                            let reason = arguments
-                                .get("reason")
-                                .and_then(|r| r.as_str())
-                                .unwrap_or("MCP Agent Task");
-                            let path = format!(
-                                "/api/lease?mins={}&reason={}",
-                                mins,
-                                reason.replace(' ', "%20")
-                            );
-                            send_cli_request(&path).unwrap_or_else(|e| format!("Error: {}", e))
-                        }
-                        "release" => send_cli_request("/api/release")
+                    if tool_name.starts_with("task_") {
+                        working = tool_name == "task_started";
+                    }
+                    let result_text =
+                        match tool_name {
+                            "task_started" | "task_finished" => send_cli_request(
+                                &agents::agent_path(&client, &session, tool_name == "task_started"),
+                            )
                             .unwrap_or_else(|e| format!("Error: {}", e)),
-                        "status" => send_cli_request("/api/status")
-                            .unwrap_or_else(|e| format!("Error: {}", e)),
-                        "postpone" => {
-                            let mins = arguments
-                                .get("minutes")
-                                .and_then(|m| m.as_u64())
-                                .unwrap_or(15);
-                            let path = format!("/api/postpone?mins={}", mins);
-                            send_cli_request(&path).unwrap_or_else(|e| format!("Error: {}", e))
-                        }
-                        _ => format!("Unknown tool: {}", tool_name),
-                    };
+                            "keep_awake" => {
+                                let mins = arguments
+                                    .get("minutes")
+                                    .and_then(|m| m.as_u64())
+                                    .unwrap_or(30);
+                                let reason = arguments
+                                    .get("reason")
+                                    .and_then(|r| r.as_str())
+                                    .unwrap_or("MCP Agent Task");
+                                let path = format!(
+                                    "/api/lease?mins={}&reason={}",
+                                    mins,
+                                    reason.replace(' ', "%20")
+                                );
+                                send_cli_request(&path).unwrap_or_else(|e| format!("Error: {}", e))
+                            }
+                            "release" => send_cli_request("/api/release")
+                                .unwrap_or_else(|e| format!("Error: {}", e)),
+                            "status" => send_cli_request("/api/status")
+                                .unwrap_or_else(|e| format!("Error: {}", e)),
+                            "postpone" => {
+                                let mins = arguments
+                                    .get("minutes")
+                                    .and_then(|m| m.as_u64())
+                                    .unwrap_or(15);
+                                let path = format!("/api/postpone?mins={}", mins);
+                                send_cli_request(&path).unwrap_or_else(|e| format!("Error: {}", e))
+                            }
+                            _ => format!("Unknown tool: {}", tool_name),
+                        };
 
                     let resp = serde_json::json!({
                         "jsonrpc": "2.0",
@@ -3569,79 +3765,10 @@ fn run_mcp_server() {
         }
         line.clear();
     }
-}
-
-// Phase 1.3: Agent Profiles
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentProfile {
-    pub name: String,
-    pub description: String,
-    pub keywords: String,
-    pub agent_cpu_threshold: f32,
-    pub gpu_threshold_pct: f32,
-}
-
-pub fn get_built_in_profiles() -> Vec<AgentProfile> {
-    vec![
-        AgentProfile {
-            name: "Claude Code".to_string(),
-            description: "Watches Claude Code CLI and background worker processes".to_string(),
-            keywords: "claude, code".to_string(),
-            agent_cpu_threshold: 2.0,
-            gpu_threshold_pct: 5.0,
-        },
-        AgentProfile {
-            name: "Cursor".to_string(),
-            description: "Watches Cursor IDE and Language Server indexers".to_string(),
-            keywords: "cursor, code, language_server".to_string(),
-            agent_cpu_threshold: 2.0,
-            gpu_threshold_pct: 5.0,
-        },
-        AgentProfile {
-            name: "Antigravity".to_string(),
-            description: "Watches Antigravity IDE agent runner and MCP sidecars".to_string(),
-            keywords: "antigravity, language_server".to_string(),
-            agent_cpu_threshold: 2.0,
-            gpu_threshold_pct: 5.0,
-        },
-        AgentProfile {
-            name: "Ollama & Local LLM".to_string(),
-            description: "Watches Ollama, llama.cpp, and local GPU inference runners".to_string(),
-            keywords: "ollama, llama, vllm".to_string(),
-            agent_cpu_threshold: 5.0,
-            gpu_threshold_pct: 10.0,
-        },
-        AgentProfile {
-            name: "Docker & Containers".to_string(),
-            description: "Watches Docker daemon, containerd, and WSL2 background tasks".to_string(),
-            keywords: "docker, dockerd, containerd, wsl".to_string(),
-            agent_cpu_threshold: 3.0,
-            gpu_threshold_pct: 5.0,
-        },
-        AgentProfile {
-            name: "Rust / Cargo Toolchain".to_string(),
-            description: "Watches cargo builds, rustc, and rust-analyzer".to_string(),
-            keywords: "cargo, rustc, rust-analyzer".to_string(),
-            agent_cpu_threshold: 5.0,
-            gpu_threshold_pct: 5.0,
-        },
-        AgentProfile {
-            name: "Node / Web Toolchain".to_string(),
-            description: "Watches node, npm, pnpm, bun, tsc, vite, and next dev servers"
-                .to_string(),
-            keywords: "node, npm, pnpm, bun, tsc, esbuild, vite".to_string(),
-            agent_cpu_threshold: 3.0,
-            gpu_threshold_pct: 5.0,
-        },
-        AgentProfile {
-            name: "Python ML".to_string(),
-            description: "Watches python training scripts, PyTorch, and Jupyter kernels"
-                .to_string(),
-            keywords: "python, torch, jupyter".to_string(),
-            agent_cpu_threshold: 5.0,
-            gpu_threshold_pct: 10.0,
-        },
-    ]
+    // The tool was closed in the middle of a task.
+    if working {
+        let _ = send_cli_request(&agents::agent_path(&client, &session, false));
+    }
 }
 
 pub fn send_wol_packet(mac_str: &str, broadcast_ip: Option<&str>) -> Result<(), String> {
@@ -3739,6 +3866,9 @@ fn handle_cli_command(args: &[String]) {
         "mcp" => {
             run_mcp_server();
         }
+        "hook" => {
+            agents::run_hook(args.get(2).map(String::as_str).unwrap_or("An agent"));
+        }
         "lease" => {
             let mins = args
                 .get(2)
@@ -3786,10 +3916,22 @@ fn handle_cli_command(args: &[String]) {
                         "Agent CPU        : {:.1}% ({})",
                         v["live_agent_cpu"], v["live_agent_proc"]
                     );
-                    println!("GPU Compute      : {:.1}%", v["live_gpu"]);
-                    println!("Whole-PC CPU     : {:.1}%", v["live_pc_cpu"]);
-                    println!("Whole-PC Disk    : {:.0} KB/s", v["live_pc_disk"]);
-                    println!("Whole-PC Network : {:.0} KB/s", v["live_pc_net"]);
+                    println!(
+                        "GPU (info only)  : {:.1}%",
+                        v["live_gpu"].as_f64().unwrap_or(0.0)
+                    );
+                    println!(
+                        "Whole-PC CPU     : {:.1}%",
+                        v["live_pc_cpu"].as_f64().unwrap_or(0.0)
+                    );
+                    println!(
+                        "Whole-PC Disk    : {:.0} KB/s",
+                        v["live_pc_disk"].as_f64().unwrap_or(0.0)
+                    );
+                    println!(
+                        "Whole-PC Network : {:.0} KB/s",
+                        v["live_pc_net"].as_f64().unwrap_or(0.0)
+                    );
                     println!("Mic/Cam In Use   : {}", v["live_mic_cam_active"]);
                     println!(
                         "Agent Lease      : {} ({})",
@@ -3863,6 +4005,7 @@ fn handle_cli_command(args: &[String]) {
             println!("Usage:");
             println!("  agent-power-guard run [--max-mins N] [--reason \"text\"] -- <cmd...>  - Keep awake while command runs (process-bound lease)");
             println!("  agent-power-guard mcp                                              - Launch stdio Model Context Protocol (MCP) server");
+            println!("  agent-power-guard hook <name>                                      - Report started/finished from a coding tool's hook (reads JSON on stdin)");
             println!("  agent-power-guard lease [mins] [reason]                            - Block sleep with an active agent lease");
             println!("  agent-power-guard release                                          - Release active agent lease");
             println!("  agent-power-guard status                                           - Query watchdog status");
@@ -3916,6 +4059,11 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
     let power_req_shared = probes::start_power_request_worker();
     let wake_tracker = probes::WakeEventTracker::start();
     let wake_lock = probes::WakeLockController::start();
+    let screen = display::DisplayTracker::start();
+    let agent_sessions = jobs::start_agent_session_worker();
+    let mut screen_timer: Option<u32> = None;
+    let mut screen_off_tries = 0u32;
+    let mut last_screen_off = Instant::now();
     let mut cached_default_nics = probes::query_default_route_nic_names();
     let mut last_nic_refresh = Instant::now();
     let mut last_best_perf_notif = 0u64;
@@ -3942,12 +4090,17 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cpu().with_disk_usage(),
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_disk_usage()
+                // On Linux threads would count as programs of their own
+                .without_tasks(),
         );
 
         disks.refresh_specifics(false, DiskRefreshKind::nothing().with_io_usage());
         nets.refresh(false);
 
+        sys.refresh_memory();
         let whole_pc_cpu = sys.global_cpu_usage();
 
         let mut total_disk_r = 0u64;
@@ -3961,11 +4114,11 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
 
         let gpu_reading = probes::sample_gpu_probe();
         let (mic_held, cam_held, mic_cam_app) = check_mic_camera_active();
-        let audio_reading = audio_media_shared
+        let mut audio_reading = audio_media_shared
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let power_req_snap = power_req_shared
+        let mut power_req_snap = power_req_shared
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
@@ -3974,12 +4127,13 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
 
         let trigger_sleep;
         let mut trigger_monitor_off = false;
+        let mut set_screen_timer: Option<(u32, u32)> = None;
         let mut diag_action = crate::diag::DiagTickAction {
             media: crate::diag::DiagLaunchMedia::None,
             workload: crate::diag::DiagWorkloadCommand::None,
         };
         let is_diag_active;
-        let hold_os_wake_lock;
+        let wake_hold;
         let mut wake_sleep_stabilize = false;
 
         {
@@ -3993,6 +4147,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             s.last_wall_clock_secs = now_wall;
             if idle_secs < 10 {
                 s.monitor_off_triggered_this_idle = false;
+                screen_off_tries = 0;
             }
 
             let wake_cls = if woke_now {
@@ -4045,15 +4200,36 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 }
             }
 
+            let ignored_apps = s.config.ignored_apps.clone();
+            probes::drop_ignored_apps(&ignored_apps, &mut audio_reading.media, &mut power_req_snap);
+            let mic_ignored = probes::is_ignored_app(&mic_cam_app, &ignored_apps);
+            let (mic_held, cam_held) = (mic_held && !mic_ignored, cam_held && !mic_ignored);
+
+            let job_settings = probes::JobSettings {
+                enabled: s.config.detect_known_jobs,
+                user_cpu_pct: s.config.agent_cpu_threshold,
+                asked_to_stay_awake: power_req_snap
+                    .owners
+                    .iter()
+                    .filter(|o| {
+                        o.category == "SYSTEM"
+                            && o.caller_type == "PROCESS"
+                            && !crate::intent::is_browser_process(&o.name)
+                    })
+                    .map(|o| o.name.to_lowercase())
+                    .collect(),
+            };
             let enriched = probes::sample_processes_enriched(
                 &sys,
                 &agent_keywords,
                 &download_keywords,
                 &ignored_keywords,
+                &ignored_apps,
                 &disk_noise_keywords,
                 s.agent_lease_pid,
                 &audio_reading.active_audio_pids,
                 &mic_cam_app,
+                &job_settings,
             );
 
             let (raw_pc_net_kbps, filtered_pc_net_kbps) = probes::compute_filtered_net_kbps(
@@ -4073,7 +4249,8 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 })
                 .collect();
 
-            let self_adjusted_pc_cpu = (whole_pc_cpu - enriched.self_cpu_norm).max(0.0);
+            let self_adjusted_pc_cpu =
+                (whole_pc_cpu - enriched.self_cpu_norm - enriched.ignored_cpu_norm).max(0.0);
             let has_active_power_req = power_req_snap.display_active;
 
             // Update live telemetry snapshot
@@ -4104,31 +4281,47 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             s.live_audio_render_app = audio_reading.media.render_app.clone();
             s.live_battery_status = batt;
 
-            // Update 120s rolling history
-            if s.history_agent_cpu.len() >= HISTORY_LEN {
-                s.history_agent_cpu.pop_front();
-            }
-            s.history_agent_cpu.push_back(enriched.max_agent_cpu);
+            s.gpu_unavailable = gpu_reading.health.reason().map(str::to_string);
+            let gb = |bytes: u64| bytes as f32 / 1_073_741_824.0;
+            s.live_mem_total_gb = gb(sys.total_memory());
+            s.live_mem_used_gb = gb(sys.used_memory());
+            s.live_mem_pct = if s.live_mem_total_gb > 0.0 {
+                100.0 * s.live_mem_used_gb / s.live_mem_total_gb
+            } else {
+                0.0
+            };
 
-            if s.history_gpu.len() >= HISTORY_LEN {
-                s.history_gpu.pop_front();
-            }
-            s.history_gpu.push_back(gpu_reading.util_pct);
+            let mem_pct = s.live_mem_pct;
+            let job_cpu = enriched.running_job.as_ref().map_or(0.0, |j| j.cpu_pct);
+            push_history(
+                &mut s.history_agent_cpu,
+                enriched.max_agent_cpu.max(job_cpu),
+            );
+            push_history(&mut s.history_gpu, gpu_reading.util_pct);
+            push_history(&mut s.history_pc_cpu, self_adjusted_pc_cpu);
+            push_history(&mut s.history_pc_disk, effective_disk_now);
+            push_history(&mut s.history_pc_net, filtered_pc_net_kbps);
+            push_history(&mut s.history_mem, mem_pct);
 
-            if s.history_pc_cpu.len() >= HISTORY_LEN {
-                s.history_pc_cpu.pop_front();
-            }
-            s.history_pc_cpu.push_back(self_adjusted_pc_cpu);
-
-            if s.history_pc_disk.len() >= HISTORY_LEN {
-                s.history_pc_disk.pop_front();
-            }
-            s.history_pc_disk.push_back(effective_disk_now);
-
-            if s.history_pc_net.len() >= HISTORY_LEN {
-                s.history_pc_net.pop_front();
-            }
-            s.history_pc_net.push_back(filtered_pc_net_kbps);
+            // Agents that said they are working, or wrote to their session a moment ago
+            s.agent_reports.retain(|_, r| r.until_epoch > now_wall);
+            let reporting_agent = match s.agent_reports.len() {
+                0 => None,
+                1 => s.agent_reports.values().next().map(|r| r.name.clone()),
+                n => Some(format!("{} agent sessions", n)),
+            };
+            let finished = s.agent_finished_epoch;
+            let agent_session = agent_sessions
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .filter(|a| {
+                    s.config.detect_agent_sessions
+                        && now_wall.saturating_sub(a.last_write_epoch) <= jobs::SESSION_FRESH_SECS
+                        // The last lines are written just after "finished".
+                        && a.last_write_epoch > finished + 10
+                })
+                .map(|a| a.label);
 
             if let Some(until) = s.config.stay_awake_until_epoch_secs {
                 if now_wall >= until {
@@ -4166,7 +4359,6 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 whole_pc_cpu: self_adjusted_pc_cpu,
                 whole_pc_disk_kbps,
                 whole_pc_net_kbps: raw_pc_net_kbps,
-                gpu_util: gpu_reading.util_pct,
                 mic_active: mic_held,
                 cam_active: cam_held,
                 mic_cam_app: mic_cam_app.clone(),
@@ -4179,8 +4371,16 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 battery_pct: batt.percent,
                 stay_awake_until: s.config.stay_awake_until_epoch_secs,
                 is_laptop: s.detected_specs.is_laptop,
-                gpu_power_mw: gpu_reading.power_mw,
-                gpu_health: gpu_reading.health,
+                running_job: enriched.running_job,
+                reporting_agent,
+                agent_session,
+                top_cpu_proc: enriched
+                    .top_processes
+                    .iter()
+                    .find(|p| !p.is_ignored)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default(),
+                display_off: screen.is_off().unwrap_or(s.monitor_off_triggered_this_idle),
                 attributed_disk_kbps: Some(enriched.attributed_disk_kbps),
                 raw_physical_disk_available: true,
                 top_disk_proc: enriched.top_disk_proc,
@@ -4238,8 +4438,8 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             s.media_lock_app = decision.media_lock_app;
             s.active_power_owners = decision.active_power_owners;
             s.suppressed_browser_request = decision.suppressed_browser_request;
-            s.gpu_effective_threshold_pct = decision.gpu_effective_threshold_pct;
-            s.gpu_idle_floor_pct = decision.gpu_idle_floor_pct;
+            s.human_present = decision.human_present;
+            s.screen_kept_on = decision.hold_display_on;
             s.suggested_thresholds = decision.suggested_thresholds;
 
             s.cond1_idle = decision.cond1_idle;
@@ -4251,21 +4451,48 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             s.cond7_spike_filter = decision.cond7_spike_filter;
             s.cond8_monitor_timeout = decision.cond8_monitor_timeout;
             s.cond9_power_requests = decision.cond9_power_requests;
-            s.cond10_gpu = decision.cond10_gpu;
             s.cond11_mic_cam = decision.cond11_mic_cam;
 
             trigger_sleep = decision.trigger_sleep;
-            hold_os_wake_lock = decision.hold_os_wake_lock;
+            wake_hold = probes::WakeHold::new(decision.hold_os_wake_lock, decision.hold_display_on);
 
             if decision.stage1_display_off_allowed
                 && s.config.cond8_monitor_timeout_enabled
                 && !s.monitor_off_triggered_this_idle
-                && !decision.defer_display_off_for_monitor_audio
                 && idle_secs >= s.config.monitor_timeout_mins.saturating_mul(60)
                 && !trigger_sleep
             {
                 s.monitor_off_triggered_this_idle = true;
+                trigger_monitor_off = screen.is_off() != Some(true);
+            } else if s.monitor_off_triggered_this_idle
+                && decision.stage1_display_off_allowed
+                && s.config.cond8_monitor_timeout_enabled
+                && !trigger_sleep
+                && screen.is_off() == Some(false)
+                && screen_off_tries < 3
+                && last_screen_off.elapsed() >= Duration::from_secs(60)
+            {
+                // Something switched the screen on again although nobody is here.
                 trigger_monitor_off = true;
+            }
+
+            // Keep the system's own screen timer equal to the profile, and put the user's value
+            // back whenever this app is not in charge.
+            let wanted_timer = (s.operational_mode == OperationalMode::SmartGuard
+                && s.config.cond8_monitor_timeout_enabled)
+                .then(|| s.config.monitor_timeout_mins.max(1) * 60);
+            if wanted_timer != screen_timer {
+                screen_timer = wanted_timer;
+                if let Some(secs) = wanted_timer {
+                    if s.config.original_display_timeouts.is_none() {
+                        s.config.original_display_timeouts = display::read_timeouts();
+                        s.config_dirty = true;
+                    }
+                    set_screen_timer = Some((secs, secs));
+                } else if let Some(original) = s.config.original_display_timeouts.take() {
+                    set_screen_timer = Some(original);
+                    s.config_dirty = true;
+                }
             }
 
             if let Some(dur) = decision.log_monitor_off_duration {
@@ -4274,40 +4501,70 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
 
             // Block History & Wakeup Logging (§5.9)
             if s.config.block_history_enabled {
-                if let Some(cls) = decision.detected_wake_classification {
-                    s.record_block_event(
-                        now_wall,
-                        now_wall + 2,
-                        2,
-                        format!("Wakeup: {}", cls.label()),
-                        vec![format!("Wakeup source: {}", cls.label())],
-                    );
-                }
-
-                let new_primary = decision.blockers.first().cloned();
-                if new_primary != s.current_primary_blocker {
-                    if let Some(start) = s.current_block_start_epoch_secs {
-                        let duration = now_wall.saturating_sub(start);
-                        if duration >= 2 {
-                            if let Some(prev) = s.current_primary_blocker.take() {
-                                let all = s.current_all_blockers.clone();
-                                s.record_block_event(start, now_wall, duration, prev, all);
+                // Only what kept the PC awake while nobody was here is worth remembering.
+                let reasons: Vec<String> = if decision.would_have_slept {
+                    s.structured_blockers
+                        .iter()
+                        .filter(|b| b.condition != 1)
+                        .map(|b| b.past_text())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if decision.would_have_slept {
+                    let s = &mut *s;
+                    for b in &s.structured_blockers {
+                        let Some(process) = b.ignore_target.as_ref().filter(|_| b.condition != 1)
+                        else {
+                            continue;
+                        };
+                        match s
+                            .current_programs
+                            .iter_mut()
+                            .find(|p| &p.process == process && p.how == b.name)
+                        {
+                            Some(p) => {
+                                p.secs += 1;
+                                p.value.clone_from(&b.value);
                             }
+                            None => s.current_programs.push(advisor::BlockedBy {
+                                process: process.clone(),
+                                how: b.name.clone(),
+                                secs: 1,
+                                value: b.value.clone(),
+                            }),
                         }
                     }
-                    if let Some(b) = &new_primary {
-                        s.current_block_start_epoch_secs = Some(now_wall);
-                        s.current_primary_blocker = Some(b.clone());
-                        s.current_all_blockers = decision.blockers.clone();
-                    } else {
-                        s.current_block_start_epoch_secs = None;
-                        s.current_primary_blocker = None;
-                        s.current_all_blockers.clear();
+                }
+                let new_primary = reasons.first().cloned();
+                if new_primary != s.current_primary_blocker {
+                    if let (Some(start), Some(prev)) = (
+                        s.current_block_start_epoch_secs,
+                        s.current_primary_blocker.take(),
+                    ) {
+                        let all = std::mem::take(&mut s.current_all_blockers);
+                        s.record_block_event(
+                            start,
+                            now_wall,
+                            now_wall.saturating_sub(start),
+                            prev,
+                            all,
+                        );
+                    }
+                    s.current_block_start_epoch_secs = new_primary.as_ref().map(|_| now_wall);
+                    s.current_primary_blocker = new_primary;
+                    s.current_all_blockers = reasons;
+                } else {
+                    for r in reasons {
+                        if !s.current_all_blockers.contains(&r) {
+                            s.current_all_blockers.push(r);
+                        }
                     }
                 }
 
                 if now_wall % 60 == 0 {
                     check_and_rotate_block_history();
+                    advisor::check_now_and_then(&mut s, &state, now_wall);
                 }
             }
 
@@ -4437,7 +4694,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             }
 
             // Automated Diagnostic Session & Spec Auto-Fetch
-            if (s.diag_session.active || s.active_tab == ActiveTab::Diagnostic)
+            if (s.diag_session.active || s.page == Page::SelfTest)
                 && !s.detected_specs.fetched
                 && !s.watt_calc.spec_fetch_in_progress
             {
@@ -4448,25 +4705,58 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             if is_diag_active {
                 // Dynamic Watt Calculation from component specifications
                 let is_laptop = s.detected_specs.is_laptop;
-                let psu_eff = if is_laptop { 0.90 } else { (s.watt_calc.psu_efficiency_pct / 100.0).clamp(0.60, 0.98) };
-                let cpu_idle_w = if is_laptop { 8.0 } else { s.watt_calc.cpu_idle_w };
-                let gpu_idle_w = if is_laptop { 0.0 } else { s.watt_calc.gpu_idle_w };
-                let board_fans_w = if is_laptop { 4.0 } else { s.watt_calc.mobo_ram_ssd_fans_w };
-                let extras_w = if is_laptop { 1.0 } else { s.watt_calc.peripherals_w };
+                let psu_eff = if is_laptop {
+                    0.90
+                } else {
+                    (s.watt_calc.psu_efficiency_pct / 100.0).clamp(0.60, 0.98)
+                };
+                let cpu_idle_w = if is_laptop {
+                    8.0
+                } else {
+                    s.watt_calc.cpu_idle_w
+                };
+                let gpu_idle_w = if is_laptop {
+                    0.0
+                } else {
+                    s.watt_calc.gpu_idle_w
+                };
+                let board_fans_w = if is_laptop {
+                    4.0
+                } else {
+                    s.watt_calc.mobo_ram_ssd_fans_w
+                };
+                let extras_w = if is_laptop {
+                    1.0
+                } else {
+                    s.watt_calc.peripherals_w
+                };
                 let mon_count = s.watt_calc.monitor_count.max(1) as f32;
-                let mon_each_w = if is_laptop { 6.0 } else { s.watt_calc.monitor_each_w.clamp(5.0, 250.0) };
+                let mon_each_w = if is_laptop {
+                    6.0
+                } else {
+                    s.watt_calc.monitor_each_w.clamp(5.0, 250.0)
+                };
                 let monitors_active_w = mon_count * mon_each_w;
 
                 let dynamic_cpu_w = cpu_idle_w
                     + (whole_pc_cpu / 100.0)
-                        * if is_laptop { 35.0 } else { (s.detected_specs.cpu_cores as f32 * 12.0).clamp(35.0, 150.0) };
-                let dynamic_gpu_w = gpu_idle_w + (gpu_reading.util_pct / 100.0) * if is_laptop { 30.0 } else { 110.0 };
+                        * if is_laptop {
+                            35.0
+                        } else {
+                            (s.detected_specs.cpu_cores as f32 * 12.0).clamp(35.0, 150.0)
+                        };
+                let dynamic_gpu_w = gpu_idle_w
+                    + (gpu_reading.util_pct / 100.0) * if is_laptop { 30.0 } else { 110.0 };
                 let pc_internal_active_w = dynamic_cpu_w + dynamic_gpu_w + board_fans_w + extras_w;
                 let pc_wall_w = pc_internal_active_w / psu_eff;
                 let est_active_watts = pc_wall_w + monitors_active_w;
 
                 let est_display_off_watts = pc_wall_w + (mon_count * 0.5); // monitors in sleep draw ~0.5W
-                let est_sleep_watts = if is_laptop { 2.0 } else { s.watt_calc.sleep_watts.clamp(1.0, 15.0) };
+                let est_sleep_watts = if is_laptop {
+                    2.0
+                } else {
+                    s.watt_calc.sleep_watts.clamp(1.0, 15.0)
+                };
 
                 let display_off_condition_met = trigger_monitor_off;
                 let sleep_condition_met = trigger_sleep;
@@ -4497,7 +4787,10 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 } else if s.detected_specs.gpu_vram_gb <= 0.0 {
                     format!("{} (Shared System Memory)", s.detected_specs.gpu_name)
                 } else {
-                    format!("{} ({:.1} GB VRAM)", s.detected_specs.gpu_name, s.detected_specs.gpu_vram_gb)
+                    format!(
+                        "{} ({:.1} GB VRAM)",
+                        s.detected_specs.gpu_name, s.detected_specs.gpu_vram_gb
+                    )
                 };
 
                 let standby_label = if s.detected_specs.is_modern_standby {
@@ -4687,8 +4980,10 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             }
         }
 
-        // Sync OS wake-lock thread (Best Performance mode)
-        wake_lock.set_locked(hold_os_wake_lock);
+        wake_lock.hold(wake_hold);
+        if let Some((ac, dc)) = set_screen_timer {
+            display::write_timeouts(ac, dc);
+        }
 
         if wake_sleep_stabilize {
             std::thread::sleep(Duration::from_millis(1200));
@@ -4696,7 +4991,9 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
 
         // Execute Stage 1 Display-Off outside mutex lock (SUPPRESSED during diagnostic test)
         if trigger_monitor_off && !is_diag_active {
-            turn_off_monitors_now();
+            screen_off_tries += 1;
+            last_screen_off = Instant::now();
+            display::turn_off_now();
         }
 
         // Execute sleep outside of mutex lock (SUPPRESSED during diagnostic test)
@@ -4712,7 +5009,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 .as_secs();
             let mut s = state.lock().unwrap();
             if ok {
-                let slept_secs = after_sleep.saturating_sub(before_sleep).max(60);
+                let slept_secs = after_sleep.saturating_sub(before_sleep);
                 s.log_energy_event("sleep", slept_secs);
             } else {
                 s.set_toast(
@@ -4745,14 +5042,17 @@ pub fn run_headless_daemon() {
         set_startup_task(true);
     }
     let port = config.web_server_port;
+    let lan = config.allow_lan_access;
     let state = Arc::new(Mutex::new(SharedState::new(config)));
     let rate_limiter = Arc::new(RateLimiter::new());
 
     start_web_server(Arc::clone(&state), port, rate_limiter);
-    let token = get_or_create_api_token();
+    get_or_create_api_token();
     println!("Watchdog daemon active.");
-    println!("REST API listening on: http://0.0.0.0:{}", port);
-    println!("API Token: {}", token);
+    println!("Web page: http://127.0.0.1:{}", port);
+    println!("Other devices: {}", if lan { "allowed" } else { "refused" });
+    // The key itself stays out of the log.
+    println!("Access key: {}", get_api_token_path().display());
     println!("Press Ctrl+C to terminate daemon.");
     println!("==================================================");
 
@@ -6638,8 +6938,17 @@ pub fn trigger_spec_fetch_locked(s: &mut SharedState, state: Arc<Mutex<SharedSta
     });
 }
 
+/// Puts the system's own screen timer back. The app is no longer in charge after this.
+pub fn release_system_settings(s: &mut SharedState) {
+    if let Some((ac, dc)) = s.config.original_display_timeouts.take() {
+        display::write_timeouts(ac, dc);
+        s.config.save();
+    }
+}
+
 pub fn execute_software_uninstall(wipe_data: bool) -> Result<(), String> {
     set_startup_task(false);
+    agents::disconnect_all();
     uninstall_service();
 
     if wipe_data {
@@ -6705,16 +7014,6 @@ if ($item -and $item.PSChildName -match '^\{[0-9A-Fa-f-]+\}$') { Write-Output $i
         }
         let _ = std::fs::remove_file(&exe);
         std::process::exit(0);
-    }
-}
-
-fn format_time_compact(secs: u32) -> String {
-    let m = secs / 60;
-    let s = secs % 60;
-    if m > 0 {
-        format!("{}m {:02}s", m, s)
-    } else {
-        format!("{}s", s)
     }
 }
 
@@ -6835,5455 +7134,6 @@ pub fn read_os_clipboard() -> Option<String> {
     None
 }
 
-#[derive(Clone, Copy)]
-pub enum UiIcon {
-    Shield,
-    Pause,
-    Bolt,
-    Info,
-    Sleep,
-    Clock,
-    Sliders,
-    Tray,
-    Sun,
-    Moon,
-    History,
-    Coin,
-    Bell,
-    Globe,
-    Search,
-    Copy,
-    Folder,
-    Trash,
-    Download,
-    Check,
-    Warning,
-    Lock,
-    Battery,
-    Cpu,
-    Refresh,
-    Activity,
-}
-
-fn paint_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32, icon: UiIcon) {
-    let w = rect.width();
-    let h = rect.height();
-    let l = rect.left();
-    let t = rect.top();
-    let p = |x: f32, y: f32| egui::pos2(l + x * w, t + y * h);
-    let st = egui::Stroke::new(1.5, color);
-
-    match icon {
-        UiIcon::Shield => {
-            let pts = [
-                p(0.50, 0.10),
-                p(0.86, 0.24),
-                p(0.82, 0.58),
-                p(0.50, 0.90),
-                p(0.18, 0.58),
-                p(0.14, 0.24),
-                p(0.50, 0.10),
-            ];
-            for seg in pts.windows(2) {
-                painter.line_segment([seg[0], seg[1]], st);
-            }
-            painter.line_segment([p(0.35, 0.50), p(0.46, 0.62)], st);
-            painter.line_segment([p(0.46, 0.62), p(0.68, 0.38)], st);
-        }
-        UiIcon::Pause => {
-            painter.rect_filled(
-                egui::Rect::from_min_max(p(0.24, 0.18), p(0.42, 0.82)),
-                1.0,
-                color,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_max(p(0.58, 0.18), p(0.76, 0.82)),
-                1.0,
-                color,
-            );
-        }
-        UiIcon::Bolt => {
-            painter.line_segment([p(0.58, 0.10), p(0.26, 0.52)], st);
-            painter.line_segment([p(0.26, 0.52), p(0.52, 0.52)], st);
-            painter.line_segment([p(0.52, 0.52), p(0.40, 0.90)], st);
-            painter.line_segment([p(0.40, 0.90), p(0.74, 0.44)], st);
-            painter.line_segment([p(0.74, 0.44), p(0.48, 0.44)], st);
-            painter.line_segment([p(0.48, 0.44), p(0.58, 0.10)], st);
-        }
-        UiIcon::Info => {
-            painter.circle_stroke(rect.center(), w * 0.40, st);
-            painter.circle_filled(p(0.50, 0.30), 1.1, color);
-            painter.line_segment([p(0.50, 0.44), p(0.50, 0.72)], st);
-        }
-        UiIcon::Sleep => {
-            // Crescent moon + Z
-            painter.circle_stroke(rect.center(), w * 0.38, st);
-            painter.line_segment([p(0.36, 0.36), p(0.64, 0.36)], st);
-            painter.line_segment([p(0.64, 0.36), p(0.36, 0.64)], st);
-            painter.line_segment([p(0.36, 0.64), p(0.64, 0.64)], st);
-        }
-        UiIcon::Clock => {
-            painter.circle_stroke(rect.center(), w * 0.40, st);
-            painter.line_segment([p(0.50, 0.26), p(0.50, 0.52)], st);
-            painter.line_segment([p(0.50, 0.52), p(0.68, 0.62)], st);
-        }
-        UiIcon::Sliders => {
-            for y in [0.26, 0.50, 0.74] {
-                painter.line_segment([p(0.14, y), p(0.86, y)], st);
-            }
-            painter.circle_filled(p(0.36, 0.26), 2.1, color);
-            painter.circle_filled(p(0.66, 0.50), 2.1, color);
-            painter.circle_filled(p(0.44, 0.74), 2.1, color);
-        }
-        UiIcon::Tray => {
-            painter.line_segment([p(0.18, 0.60), p(0.18, 0.84)], st);
-            painter.line_segment([p(0.18, 0.84), p(0.82, 0.84)], st);
-            painter.line_segment([p(0.82, 0.84), p(0.82, 0.60)], st);
-            painter.line_segment([p(0.50, 0.16), p(0.50, 0.64)], st);
-            painter.line_segment([p(0.32, 0.48), p(0.50, 0.66)], st);
-            painter.line_segment([p(0.68, 0.48), p(0.50, 0.66)], st);
-        }
-        UiIcon::Sun => {
-            painter.circle_stroke(rect.center(), w * 0.22, st);
-            for (dx, dy) in [
-                (0.0, -1.0),
-                (0.0, 1.0),
-                (-1.0, 0.0),
-                (1.0, 0.0),
-                (-0.7, -0.7),
-                (0.7, -0.7),
-                (-0.7, 0.7),
-                (0.7, 0.7),
-            ] {
-                let c = rect.center();
-                let r1 = w * 0.30;
-                let r2 = w * 0.43;
-                painter.line_segment(
-                    [
-                        egui::pos2(c.x + dx * r1, c.y + dy * r1),
-                        egui::pos2(c.x + dx * r2, c.y + dy * r2),
-                    ],
-                    st,
-                );
-            }
-        }
-        UiIcon::Moon => {
-            let pts = [
-                p(0.62, 0.16),
-                p(0.42, 0.24),
-                p(0.32, 0.42),
-                p(0.34, 0.62),
-                p(0.48, 0.78),
-                p(0.68, 0.84),
-                p(0.82, 0.78),
-                p(0.64, 0.70),
-                p(0.56, 0.52),
-                p(0.58, 0.34),
-                p(0.72, 0.20),
-                p(0.62, 0.16),
-            ];
-            for seg in pts.windows(2) {
-                painter.line_segment([seg[0], seg[1]], st);
-            }
-        }
-        UiIcon::History => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.18, 0.16), p(0.82, 0.84)),
-                2.0,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment([p(0.32, 0.36), p(0.68, 0.36)], st);
-            painter.line_segment([p(0.32, 0.52), p(0.68, 0.52)], st);
-            painter.line_segment([p(0.32, 0.68), p(0.56, 0.68)], st);
-        }
-        UiIcon::Coin => {
-            painter.line_segment([p(0.16, 0.78), p(0.84, 0.78)], st);
-            painter.rect_filled(
-                egui::Rect::from_min_max(p(0.22, 0.54), p(0.34, 0.74)),
-                1.0,
-                color,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_max(p(0.44, 0.38), p(0.56, 0.74)),
-                1.0,
-                color,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_max(p(0.66, 0.20), p(0.78, 0.74)),
-                1.0,
-                color,
-            );
-        }
-        UiIcon::Bell => {
-            painter.line_segment([p(0.28, 0.68), p(0.32, 0.32)], st);
-            painter.line_segment([p(0.32, 0.32), p(0.50, 0.16)], st);
-            painter.line_segment([p(0.50, 0.16), p(0.68, 0.32)], st);
-            painter.line_segment([p(0.68, 0.32), p(0.72, 0.68)], st);
-            painter.line_segment([p(0.20, 0.68), p(0.80, 0.68)], st);
-            painter.circle_filled(p(0.50, 0.82), 1.6, color);
-        }
-        UiIcon::Globe => {
-            painter.circle_stroke(rect.center(), w * 0.40, st);
-            painter.line_segment([p(0.12, 0.50), p(0.88, 0.50)], st);
-            painter.line_segment([p(0.50, 0.12), p(0.50, 0.88)], st);
-        }
-        UiIcon::Search => {
-            painter.circle_stroke(p(0.43, 0.43), w * 0.27, st);
-            painter.line_segment([p(0.63, 0.63), p(0.86, 0.86)], st);
-        }
-        UiIcon::Copy => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.32, 0.16), p(0.84, 0.68)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment([p(0.20, 0.34), p(0.20, 0.82)], st);
-            painter.line_segment([p(0.20, 0.82), p(0.68, 0.82)], st);
-        }
-        UiIcon::Folder => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.14, 0.28), p(0.86, 0.80)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment([p(0.16, 0.28), p(0.24, 0.18)], st);
-            painter.line_segment([p(0.24, 0.18), p(0.48, 0.18)], st);
-            painter.line_segment([p(0.48, 0.18), p(0.56, 0.28)], st);
-        }
-        UiIcon::Trash => {
-            painter.line_segment([p(0.20, 0.26), p(0.80, 0.26)], st);
-            painter.line_segment([p(0.38, 0.16), p(0.62, 0.16)], st);
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.26, 0.28), p(0.74, 0.84)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment([p(0.42, 0.42), p(0.42, 0.72)], st);
-            painter.line_segment([p(0.58, 0.42), p(0.58, 0.72)], st);
-        }
-        UiIcon::Download => {
-            painter.line_segment([p(0.50, 0.14), p(0.50, 0.64)], st);
-            painter.line_segment([p(0.32, 0.48), p(0.50, 0.66)], st);
-            painter.line_segment([p(0.68, 0.48), p(0.50, 0.66)], st);
-            painter.line_segment([p(0.18, 0.82), p(0.82, 0.82)], st);
-        }
-        UiIcon::Check => {
-            painter.line_segment([p(0.18, 0.54), p(0.42, 0.76)], st);
-            painter.line_segment([p(0.42, 0.76), p(0.84, 0.26)], st);
-        }
-        UiIcon::Warning => {
-            painter.line_segment([p(0.50, 0.14), p(0.86, 0.82)], st);
-            painter.line_segment([p(0.86, 0.82), p(0.14, 0.82)], st);
-            painter.line_segment([p(0.14, 0.82), p(0.50, 0.14)], st);
-            painter.line_segment([p(0.50, 0.38), p(0.50, 0.58)], st);
-            painter.circle_filled(p(0.50, 0.70), 1.1, color);
-        }
-        UiIcon::Lock => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.22, 0.46), p(0.78, 0.86)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.line_segment([p(0.34, 0.46), p(0.34, 0.28)], st);
-            painter.line_segment([p(0.34, 0.28), p(0.66, 0.28)], st);
-            painter.line_segment([p(0.66, 0.28), p(0.66, 0.46)], st);
-        }
-        UiIcon::Battery => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.14, 0.28), p(0.80, 0.72)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_max(p(0.80, 0.40), p(0.88, 0.60)),
-                1.0,
-                color,
-            );
-            painter.rect_filled(
-                egui::Rect::from_min_max(p(0.22, 0.36), p(0.60, 0.64)),
-                1.0,
-                color,
-            );
-        }
-        UiIcon::Cpu => {
-            painter.rect_stroke(
-                egui::Rect::from_min_max(p(0.26, 0.26), p(0.74, 0.74)),
-                1.5,
-                st,
-                egui::StrokeKind::Inside,
-            );
-            for pos in [0.38, 0.62] {
-                painter.line_segment([p(pos, 0.12), p(pos, 0.26)], st);
-                painter.line_segment([p(pos, 0.74), p(pos, 0.88)], st);
-                painter.line_segment([p(0.12, pos), p(0.26, pos)], st);
-                painter.line_segment([p(0.74, pos), p(0.88, pos)], st);
-            }
-        }
-        UiIcon::Refresh => {
-            painter.circle_stroke(rect.center(), w * 0.34, st);
-            painter.line_segment([p(0.64, 0.18), p(0.84, 0.26)], st);
-            painter.line_segment([p(0.84, 0.26), p(0.76, 0.44)], st);
-        }
-        UiIcon::Activity => {
-            let pts = [
-                p(0.10, 0.52),
-                p(0.28, 0.52),
-                p(0.38, 0.18),
-                p(0.54, 0.86),
-                p(0.66, 0.36),
-                p(0.74, 0.52),
-                p(0.90, 0.52),
-            ];
-            for seg in pts.windows(2) {
-                painter.line_segment([seg[0], seg[1]], st);
-            }
-        }
-    }
-}
-
-fn draw_icon_inline(ui: &mut egui::Ui, size: f32, color: egui::Color32, icon: UiIcon) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
-    paint_icon(&ui.painter_at(rect), rect, color, icon);
-}
-
-fn icon_button(
-    ui: &mut egui::Ui,
-    icon: UiIcon,
-    icon_color: egui::Color32,
-    label: impl Into<egui::RichText>,
-    fill: Option<egui::Color32>,
-) -> egui::Response {
-    let rt: egui::RichText = label.into();
-    let padded = egui::RichText::new(format!("    {}", rt.text()));
-    let mut btn = egui::Button::new(if fill.is_some() {
-        padded.strong().color(egui::Color32::WHITE)
-    } else {
-        padded
-    });
-    if let Some(bg) = fill {
-        btn = btn.fill(bg);
-    }
-    let resp = ui.add(btn);
-    let r = egui::Rect::from_center_size(
-        egui::pos2(resp.rect.left() + 12.0, resp.rect.center().y),
-        egui::vec2(13.0, 13.0),
-    );
-    let ic = if fill.is_some() {
-        egui::Color32::WHITE
-    } else {
-        icon_color
-    };
-    paint_icon(&ui.painter_at(resp.rect), r, ic, icon);
-    resp
-}
-
-fn icon_heading(ui: &mut egui::Ui, icon: UiIcon, color: egui::Color32, title: &str) {
-    ui.horizontal(|ui| {
-        draw_icon_inline(ui, 18.0, color, icon);
-        ui.label(egui::RichText::new(title).strong().size(17.0));
-    });
-}
-
-fn icon_card_title(ui: &mut egui::Ui, icon: UiIcon, color: egui::Color32, title: &str) {
-    ui.horizontal(|ui| {
-        draw_icon_inline(ui, 15.0, color, icon);
-        ui.label(egui::RichText::new(title).strong().size(14.0));
-    });
-}
-
-fn app_card_frame(ui: &egui::Ui) -> egui::Frame {
-    let dark = ui.visuals().dark_mode;
-    let fill = if dark {
-        egui::Color32::from_rgb(20, 27, 38)
-    } else {
-        egui::Color32::from_rgb(248, 250, 252)
-    };
-    let border = if dark {
-        egui::Color32::from_rgb(38, 49, 68)
-    } else {
-        egui::Color32::from_rgb(203, 213, 225)
-    };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, border))
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(16, 12))
-}
-
-fn app_subcard_frame(ui: &egui::Ui) -> egui::Frame {
-    let dark = ui.visuals().dark_mode;
-    let fill = if dark {
-        egui::Color32::from_rgb(15, 22, 34)
-    } else {
-        egui::Color32::from_rgb(241, 245, 249)
-    };
-    let border = if dark {
-        egui::Color32::from_rgb(34, 46, 66)
-    } else {
-        egui::Color32::from_rgb(203, 213, 225)
-    };
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, border))
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(14, 10))
-}
-
-fn spec_bubble_colors(
-    dark: bool,
-    accent: egui::Color32,
-) -> (egui::Color32, egui::Color32, egui::Color32) {
-    if dark {
-        let mix_dark =
-            |c: u8, base: u8| -> u8 { ((base as f32) * 0.80 + (c as f32) * 0.20).round() as u8 };
-        let fill = egui::Color32::from_rgb(
-            mix_dark(accent.r(), 16),
-            mix_dark(accent.g(), 22),
-            mix_dark(accent.b(), 34),
-        );
-        let stroke = egui::Color32::from_rgb(
-            ((accent.r() as u16 * 3) / 4) as u8,
-            ((accent.g() as u16 * 3) / 4) as u8,
-            ((accent.b() as u16 * 3) / 4) as u8,
-        );
-        let text = egui::Color32::from_rgb(235, 242, 250);
-        (fill, stroke, text)
-    } else {
-        let mix_light = |c: u8| -> u8 { (255.0 * 0.84 + (c as f32) * 0.16).round() as u8 };
-        let fill = egui::Color32::from_rgb(
-            mix_light(accent.r()),
-            mix_light(accent.g()),
-            mix_light(accent.b()),
-        );
-        let stroke = egui::Color32::from_rgb(
-            ((accent.r() as u16 * 4) / 5) as u8,
-            ((accent.g() as u16 * 4) / 5) as u8,
-            ((accent.b() as u16 * 4) / 5) as u8,
-        );
-        let text = egui::Color32::from_rgb(20, 30, 45);
-        (fill, stroke, text)
-    }
-}
-
-fn measure_text_px(ui: &egui::Ui, text: &str, size: f32) -> f32 {
-    ui.painter()
-        .layout_no_wrap(
-            text.to_string(),
-            egui::FontId::proportional(size),
-            egui::Color32::WHITE,
-        )
-        .size()
-        .x
-}
-
-fn pack_pill_rows(widths: &[f32], max_row_w: f32, gap: f32) -> Vec<Vec<usize>> {
-    let mut rows: Vec<Vec<usize>> = Vec::new();
-    let mut cur_row: Vec<usize> = Vec::new();
-    let mut cur_w = 0.0f32;
-    for (idx, &w) in widths.iter().enumerate() {
-        let needed = if cur_row.is_empty() { w } else { gap + w };
-        if !cur_row.is_empty() && cur_w + needed > max_row_w {
-            rows.push(cur_row);
-            cur_row = vec![idx];
-            cur_w = w;
-        } else {
-            cur_w += needed;
-            cur_row.push(idx);
-        }
-    }
-    if !cur_row.is_empty() {
-        rows.push(cur_row);
-    }
-    rows
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_core_spec_pill(
-    ui: &mut egui::Ui,
-    dark: bool,
-    max_row_w: f32,
-    cat_key: &str,
-    prefix: &str,
-    accent: egui::Color32,
-    value: &mut String,
-    edit_target: &mut Option<(String, usize)>,
-    edit_buf: &mut String,
-) -> bool {
-    let mut changed = false;
-    let (fill, stroke, text_col) = spec_bubble_colors(dark, accent);
-    let is_editing = edit_target
-        .as_ref()
-        .is_some_and(|(k, i)| k == cat_key && *i == 0);
-    let shown = if value.trim().is_empty() {
-        "Unknown (click to edit)".to_string()
-    } else {
-        value.clone()
-    };
-    let display_txt = if shown.chars().count() > 52 {
-        let truncated: String = shown.chars().take(49).collect();
-        format!("{}...", truncated)
-    } else {
-        shown.clone()
-    };
-
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, stroke))
-        .corner_radius(11.0)
-        .inner_margin(egui::Margin::symmetric(9, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(
-                    egui::RichText::new(format!("{}:", prefix))
-                        .strong()
-                        .size(11.5)
-                        .color(accent),
-                );
-                if is_editing {
-                    let te = ui.add(
-                        egui::TextEdit::singleline(edit_buf)
-                            .desired_width((max_row_w - 170.0).clamp(140.0, 260.0))
-                            .hint_text("Enter value..."),
-                    );
-                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.small_button("Save").clicked() || enter {
-                        let cleaned = edit_buf.trim().to_string();
-                        if !cleaned.is_empty() && *value != cleaned {
-                            *value = cleaned;
-                            changed = true;
-                        }
-                        *edit_target = None;
-                    }
-                    if ui.small_button("Cancel").clicked() {
-                        *edit_target = None;
-                    }
-                } else {
-                    let lbl = egui::Label::new(
-                        egui::RichText::new(display_txt).size(11.5).color(text_col),
-                    )
-                    .sense(egui::Sense::click());
-                    let resp = ui.add(lbl.extend());
-                    if resp.on_hover_text(&shown).clicked() {
-                        *edit_target = Some((cat_key.to_string(), 0));
-                        *edit_buf = value.clone();
-                    }
-                }
-            });
-        });
-    changed
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_spec_bubble_category(
-    ui: &mut egui::Ui,
-    dark: bool,
-    cat_key: &str,
-    title: &str,
-    accent: egui::Color32,
-    items: &mut Vec<String>,
-    edit_target: &mut Option<(String, usize)>,
-    edit_buf: &mut String,
-    empty_hint: &str,
-    add_hint: &str,
-) -> bool {
-    let mut changed = false;
-    let (fill, stroke, text_col) = spec_bubble_colors(dark, accent);
-    let remove_col = if dark {
-        egui::Color32::from_rgb(252, 165, 165)
-    } else {
-        egui::Color32::from_rgb(185, 28, 28)
-    };
-    let max_row_w = (ui.available_width() - 6.0).max(220.0);
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            egui::RichText::new(format!("{} ({})", title, items.len()))
-                .strong()
-                .size(12.0)
-                .color(accent),
-        );
-        if items.is_empty() && !edit_target.as_ref().is_some_and(|(k, _)| k == cat_key) {
-            ui.label(egui::RichText::new(empty_hint).weak().size(11.5));
-        }
-    });
-
-    // Token indices: 0..items.len() for existing bubbles, items.len() for the "+ Add" chip
-    let add_token = items.len();
-    let is_adding = edit_target
-        .as_ref()
-        .is_some_and(|(k, i)| k == cat_key && *i == usize::MAX);
-    let mut widths: Vec<f32> = Vec::with_capacity(items.len() + 1);
-    for (idx, item) in items.iter().enumerate() {
-        let is_editing = edit_target
-            .as_ref()
-            .is_some_and(|(k, i)| k == cat_key && *i == idx);
-        let w = if is_editing {
-            285.0
-        } else {
-            (measure_text_px(ui, item, 11.5) + 42.0).min(max_row_w)
-        };
-        widths.push(w);
-    }
-    widths.push(if is_adding { 285.0 } else { 64.0 });
-
-    let rows = pack_pill_rows(&widths, max_row_w, 6.0);
-    let mut remove_idx: Option<usize> = None;
-
-    for row in rows {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for tok in row {
-                if tok == add_token {
-                    if is_adding {
-                        egui::Frame::new()
-                            .fill(fill)
-                            .stroke(egui::Stroke::new(1.0, stroke))
-                            .corner_radius(11.0)
-                            .inner_margin(egui::Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let te = ui.add(
-                                        egui::TextEdit::singleline(edit_buf)
-                                            .desired_width(165.0)
-                                            .hint_text(add_hint),
-                                    );
-                                    let enter = te.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    if ui.small_button("Add").clicked() || enter {
-                                        let cleaned = edit_buf.trim().to_string();
-                                        if !cleaned.is_empty()
-                                            && !items
-                                                .iter()
-                                                .any(|x| x.eq_ignore_ascii_case(&cleaned))
-                                        {
-                                            items.push(cleaned);
-                                            changed = true;
-                                        }
-                                        edit_buf.clear();
-                                        *edit_target = None;
-                                    }
-                                    if ui.small_button("Cancel").clicked() {
-                                        edit_buf.clear();
-                                        *edit_target = None;
-                                    }
-                                });
-                            });
-                    } else if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("+ Add")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(accent),
-                            )
-                            .fill(fill)
-                            .stroke(egui::Stroke::new(1.0, stroke))
-                            .corner_radius(11.0),
-                        )
-                        .on_hover_text(format!("Add custom item to {}", title))
-                        .clicked()
-                    {
-                        *edit_target = Some((cat_key.to_string(), usize::MAX));
-                        edit_buf.clear();
-                    }
-                    continue;
-                }
-
-                let idx = tok;
-                let is_editing = edit_target
-                    .as_ref()
-                    .is_some_and(|(k, i)| k == cat_key && *i == idx);
-                let raw_item = items[idx].clone();
-                let display_item = if raw_item.chars().count() > 52 {
-                    let truncated: String = raw_item.chars().take(49).collect();
-                    format!("{}...", truncated)
-                } else {
-                    raw_item.clone()
-                };
-
-                egui::Frame::new()
-                    .fill(fill)
-                    .stroke(egui::Stroke::new(1.0, stroke))
-                    .corner_radius(11.0)
-                    .inner_margin(egui::Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if is_editing {
-                                let te = ui.add(
-                                    egui::TextEdit::singleline(edit_buf)
-                                        .desired_width(170.0)
-                                        .hint_text("Edit item..."),
-                                );
-                                let enter = te.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if ui.small_button("OK").clicked() || enter {
-                                    let cleaned = edit_buf.trim().to_string();
-                                    if cleaned.is_empty() {
-                                        remove_idx = Some(idx);
-                                    } else if items[idx] != cleaned {
-                                        items[idx] = cleaned;
-                                        changed = true;
-                                    }
-                                    *edit_target = None;
-                                }
-                                if ui.small_button("Cancel").clicked() {
-                                    *edit_target = None;
-                                }
-                            } else {
-                                let lbl = egui::Label::new(
-                                    egui::RichText::new(display_item).size(11.5).color(text_col),
-                                )
-                                .sense(egui::Sense::click());
-                                let resp = ui.add(lbl.extend());
-                                if resp.on_hover_text(&raw_item).clicked() {
-                                    *edit_target = Some((cat_key.to_string(), idx));
-                                    *edit_buf = items[idx].clone();
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("x")
-                                                .strong()
-                                                .size(11.0)
-                                                .color(remove_col),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Remove from list")
-                                    .clicked()
-                                {
-                                    remove_idx = Some(idx);
-                                }
-                            }
-                        });
-                    });
-            }
-        });
-        ui.add_space(3.0);
-    }
-
-    if let Some(idx) = remove_idx {
-        if idx < items.len() {
-            items.remove(idx);
-            changed = true;
-        }
-    }
-
-    if changed {
-        *items = dedupe_clean_list(std::mem::take(items));
-    }
-    changed
-}
-
-fn load_tray_icon() -> tray_icon::Icon {
-    let png32_bytes = include_bytes!("../assets/icon_32.png");
-    if let Ok(img) = image::load_from_memory(png32_bytes) {
-        let rgba = img.into_rgba8();
-        let (w, h) = rgba.dimensions();
-        if let Ok(icon) = tray_icon::Icon::from_rgba(rgba.into_raw(), w, h) {
-            return icon;
-        }
-    }
-    let ico_bytes = include_bytes!("../assets/app.ico");
-    if let Ok(img) = image::load_from_memory(ico_bytes) {
-        let rgba = img.into_rgba8();
-        let (w, h) = rgba.dimensions();
-        if let Ok(icon) = tray_icon::Icon::from_rgba(rgba.into_raw(), w, h) {
-            return icon;
-        }
-    }
-    let fallback = vec![16u8, 185u8, 129u8, 255u8].repeat(32 * 32);
-    tray_icon::Icon::from_rgba(fallback, 32, 32).unwrap()
-}
-
-pub struct AgentPowerGuardApp {
-    state: Arc<Mutex<SharedState>>,
-    was_minimized: bool,
-    tray_icon: Option<tray_icon::TrayIcon>,
-    tray_show_id: tray_icon::menu::MenuId,
-    tray_mode_smart_id: tray_icon::menu::MenuId,
-    tray_mode_guard_off_id: tray_icon::menu::MenuId,
-    tray_mode_best_perf_id: tray_icon::menu::MenuId,
-    tray_sleep_id: tray_icon::menu::MenuId,
-    tray_exit_id: tray_icon::menu::MenuId,
-    tray_mode_balanced_id: tray_icon::menu::MenuId,
-    tray_mode_work_id: tray_icon::menu::MenuId,
-    tray_mode_night_id: tray_icon::menu::MenuId,
-    tray_mode_away_id: tray_icon::menu::MenuId,
-    tray_stay_awake_id: tray_icon::menu::MenuId,
-    tray_postpone_id: tray_icon::menu::MenuId,
-}
-
-impl AgentPowerGuardApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, state: Arc<Mutex<SharedState>>) -> Self {
-        cleanup_old_update_backup();
-        let dark_mode = {
-            let s = state.lock().unwrap();
-            s.config.dark_mode
-        };
-        cc.egui_ctx.set_visuals(if dark_mode {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        });
-
-        // Initialize System Tray Icon
-        let (
-            tray_icon,
-            show_id,
-            ms_id,
-            mgo_id,
-            mbp_id,
-            sleep_id,
-            exit_id,
-            mb_id,
-            mw_id,
-            mn_id,
-            ma_id,
-            sa_id,
-            pp_id,
-        ) = {
-            let icon = load_tray_icon();
-            let menu = tray_icon::menu::Menu::new();
-            let show_item = tray_icon::menu::MenuItem::new("Show Agent Power Guard", true, None);
-            let op_smart =
-                tray_icon::menu::MenuItem::new("Smart Guard (Watchdog Active)", true, None);
-            let op_off = tray_icon::menu::MenuItem::new("Guard Off (OS Power Plan)", true, None);
-            let op_best =
-                tray_icon::menu::MenuItem::new("Best Performance (Locked Awake)", true, None);
-            let postpone_item = tray_icon::menu::MenuItem::new("Postpone Sleep (+15m)", true, None);
-            let stay_awake_item = tray_icon::menu::MenuItem::new("Keep Awake (1 Hour)", true, None);
-            let sep1 = tray_icon::menu::PredefinedMenuItem::separator();
-            let mode_balanced =
-                tray_icon::menu::MenuItem::new("Timeout Preset: Balanced (3m)", true, None);
-            let mode_work =
-                tray_icon::menu::MenuItem::new("Timeout Preset: Work (10m)", true, None);
-            let mode_night =
-                tray_icon::menu::MenuItem::new("Timeout Preset: Night (1m)", true, None);
-            let mode_away =
-                tray_icon::menu::MenuItem::new("Timeout Preset: Away (30s)", true, None);
-            let sep2 = tray_icon::menu::PredefinedMenuItem::separator();
-            let sleep_item = tray_icon::menu::MenuItem::new("Test Sleep Now", true, None);
-            let exit_item = tray_icon::menu::MenuItem::new("Exit Agent Power Guard", true, None);
-
-            let _ = menu.append_items(&[
-                &show_item,
-                &op_smart,
-                &op_off,
-                &op_best,
-                &postpone_item,
-                &stay_awake_item,
-                &sep1,
-                &mode_balanced,
-                &mode_work,
-                &mode_night,
-                &mode_away,
-                &sep2,
-                &sleep_item,
-                &exit_item,
-            ]);
-
-            let tray = tray_icon::TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_tooltip("Agent Power Guard")
-                .with_icon(icon)
-                .build();
-
-            (
-                tray.ok(),
-                show_item.id().clone(),
-                op_smart.id().clone(),
-                op_off.id().clone(),
-                op_best.id().clone(),
-                sleep_item.id().clone(),
-                exit_item.id().clone(),
-                mode_balanced.id().clone(),
-                mode_work.id().clone(),
-                mode_night.id().clone(),
-                mode_away.id().clone(),
-                stay_awake_item.id().clone(),
-                postpone_item.id().clone(),
-            )
-        };
-
-        // Launch embedded Web Server & Remote API with Rate Limiting
-        let rate_limiter = Arc::new(RateLimiter::new());
-        let web_port = state.lock().unwrap().config.web_server_port;
-        start_web_server(Arc::clone(&state), web_port, rate_limiter);
-
-        // Launch background watchdog thread
-        start_watchdog_thread(Arc::clone(&state), Some(cc.egui_ctx.clone()));
-
-        Self {
-            state,
-            was_minimized: false,
-            tray_icon,
-            tray_show_id: show_id,
-            tray_mode_smart_id: ms_id,
-            tray_mode_guard_off_id: mgo_id,
-            tray_mode_best_perf_id: mbp_id,
-            tray_sleep_id: sleep_id,
-            tray_exit_id: exit_id,
-            tray_mode_balanced_id: mb_id,
-            tray_mode_work_id: mw_id,
-            tray_mode_night_id: mn_id,
-            tray_mode_away_id: ma_id,
-            tray_stay_awake_id: sa_id,
-            tray_postpone_id: pp_id,
-        }
-    }
-}
-
-impl eframe::App for AgentPowerGuardApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept Window Close [X]: Hide to System Tray instead of quitting!
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.tray_icon.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                flush_working_set();
-                let mut s = self.state.lock().unwrap();
-                s.set_toast("Minimized to system tray. Watchdog still active in background.");
-            }
-        }
-
-        // Handle Tray Icon Left-click or Double-click
-        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            match event {
-                tray_icon::TrayIconEvent::Click {
-                    button: tray_icon::MouseButton::Left,
-                    button_state: tray_icon::MouseButtonState::Up,
-                    ..
-                }
-                | tray_icon::TrayIconEvent::DoubleClick {
-                    button: tray_icon::MouseButton::Left,
-                    ..
-                } => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                _ => {}
-            }
-        }
-
-        // Handle Tray Context Menu clicks
-        while let Ok(menu_event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            if menu_event.id == self.tray_show_id {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            } else if menu_event.id == self.tray_mode_smart_id {
-                let mut s = self.state.lock().unwrap();
-                s.set_operational_mode(OperationalMode::SmartGuard, None);
-            } else if menu_event.id == self.tray_mode_guard_off_id {
-                let mut s = self.state.lock().unwrap();
-                s.set_operational_mode(OperationalMode::GuardOff, None);
-            } else if menu_event.id == self.tray_mode_best_perf_id {
-                let mut s = self.state.lock().unwrap();
-                s.set_operational_mode(OperationalMode::BestPerformance, None);
-            } else if menu_event.id == self.tray_sleep_id {
-                sleep_now();
-            } else if menu_event.id == self.tray_mode_balanced_id {
-                let mut s = self.state.lock().unwrap();
-                PowerMode::Balanced.apply_to_config(&mut s.config);
-                s.config_dirty = true;
-                s.set_toast("Power mode switched to Balanced via Tray.");
-            } else if menu_event.id == self.tray_mode_work_id {
-                let mut s = self.state.lock().unwrap();
-                PowerMode::Work.apply_to_config(&mut s.config);
-                s.config_dirty = true;
-                s.set_toast("Power mode switched to Work via Tray.");
-            } else if menu_event.id == self.tray_mode_night_id {
-                let mut s = self.state.lock().unwrap();
-                PowerMode::Night.apply_to_config(&mut s.config);
-                s.config_dirty = true;
-                s.set_toast("Power mode switched to Night via Tray.");
-            } else if menu_event.id == self.tray_mode_away_id {
-                let mut s = self.state.lock().unwrap();
-                PowerMode::Away.apply_to_config(&mut s.config);
-                s.config_dirty = true;
-                s.set_toast("Power mode switched to Away via Tray.");
-            } else if menu_event.id == self.tray_stay_awake_id {
-                let mut s = self.state.lock().unwrap();
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                s.config.stay_awake_until_epoch_secs = Some(now + 3600);
-                s.config_dirty = true;
-                s.set_toast("Keep Awake active for 1 hour via Tray.");
-            } else if menu_event.id == self.tray_postpone_id {
-                let mut s = self.state.lock().unwrap();
-                s.postponed_until = Some(Instant::now() + Duration::from_secs(15 * 60));
-                s.set_toast("Sleep postponed for 15 minutes via Tray.");
-            } else if menu_event.id == self.tray_exit_id {
-                std::process::exit(0);
-            }
-        }
-
-        // Update Tray Tooltip dynamically
-        if let Some(tray) = &self.tray_icon {
-            let s = self.state.lock().unwrap();
-            let tooltip = match s.operational_mode {
-                OperationalMode::BestPerformance => {
-                    "Agent Power Guard [BEST PERFORMANCE - LOCKED AWAKE]".to_string()
-                }
-                OperationalMode::GuardOff => {
-                    "Agent Power Guard [GUARD OFF - OS POWER PLAN]".to_string()
-                }
-                OperationalMode::SmartGuard => {
-                    if s.all_conditions_pass {
-                        format!(
-                            "Agent Power Guard - Sleeping in {} / {}",
-                            format_time_compact(s.countdown_secs),
-                            format_time_compact(s.countdown_max)
-                        )
-                    } else {
-                        format!(
-                            "Agent Power Guard [{}] - {}",
-                            s.intent.display_label(),
-                            s.blocker_banner_text
-                        )
-                    }
-                }
-            };
-            // Win32 szTip buffer limit is 128 characters including null terminator.
-            let safe_tooltip: String = tooltip.chars().take(120).collect();
-            let _ = tray.set_tooltip(Some(&safe_tooltip));
-        }
-
-        // Memory trim when minimized or hidden
-        let is_minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        if is_minimized && !self.was_minimized {
-            flush_working_set();
-        }
-        self.was_minimized = is_minimized;
-
-        ctx.request_repaint_after(Duration::from_millis(1000));
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // Non-focus-stealing topmost passive media prompt viewport (§5.3)
-        let prompt_needed = { self.state.lock().unwrap().media_prompt_active };
-        if prompt_needed {
-            let state_clone = Arc::clone(&self.state);
-            ui.ctx().show_viewport_deferred(
-                egui::ViewportId::from_hash_of("apg_passive_media_prompt"),
-                egui::ViewportBuilder::default()
-                    .with_title("Agent Power Guard — Media Playback")
-                    .with_inner_size([430.0, 155.0])
-                    .with_resizable(false)
-                    .with_always_on_top()
-                    .with_active(false),
-                move |vp_ui, _class| {
-                    let (app, title) = {
-                        let s = state_clone.lock().unwrap();
-                        (s.media_prompt_app.clone(), s.media_prompt_title.clone())
-                    };
-                    vp_ui.vertical(|ui| {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(format!("Playback active in {}", app))
-                                .strong()
-                                .size(14.0),
-                        );
-                        if !title.is_empty() {
-                            ui.label(egui::RichText::new(title).weak().size(11.0));
-                        }
-                        ui.label(
-                            egui::RichText::new(
-                                "You have been idle — keep this PC awake for this media session?",
-                            )
-                            .size(12.0),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if icon_button(
-                                ui,
-                                UiIcon::Check,
-                                egui::Color32::from_rgb(52, 211, 153),
-                                "Keep Awake (this session)",
-                                None,
-                            )
-                            .clicked()
-                            {
-                                state_clone
-                                    .lock()
-                                    .unwrap()
-                                    .apply_media_action(MediaPromptAction::KeepAwake);
-                            }
-                            if icon_button(
-                                ui,
-                                UiIcon::Sleep,
-                                egui::Color32::from_rgb(147, 197, 253),
-                                "Sleep Now",
-                                None,
-                            )
-                            .clicked()
-                            {
-                                let should_sleep = state_clone
-                                    .lock()
-                                    .unwrap()
-                                    .apply_media_action(MediaPromptAction::SleepNow);
-                                if should_sleep {
-                                    let _ = sleep_now();
-                                }
-                            }
-                            if ui.button("Hide").clicked() {
-                                state_clone
-                                    .lock()
-                                    .unwrap()
-                                    .apply_media_action(MediaPromptAction::Hide);
-                            }
-                        });
-                    });
-                },
-            );
-        }
-
-        // Fast-path: When hidden in the system tray, skip all widget layouts and OpenGL rendering
-        if ui.ctx().input(|i| i.viewport().visible() == Some(false)) {
-            return;
-        }
-
-        let mut s = self.state.lock().unwrap();
-
-        if ui.visuals().dark_mode != s.config.dark_mode {
-            ui.ctx().set_visuals(if s.config.dark_mode {
-                egui::Visuals::dark()
-            } else {
-                egui::Visuals::light()
-            });
-        }
-
-        // Modal: Info Guide (§6)
-        let mut guide_open = s.show_info_guide;
-        if guide_open {
-            egui::Window::new("Agent Power Guard - Guide")
-                .open(&mut guide_open)
-                .default_size([600.0, 480.0])
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ui.ctx(), |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        for sec in get_info_guide_sections() {
-                            app_card_frame(ui).show(ui, |ui| {
-                                icon_card_title(
-                                    ui,
-                                    UiIcon::Info,
-                                    egui::Color32::from_rgb(96, 165, 250),
-                                    sec.title,
-                                );
-                                ui.add_space(4.0);
-                                ui.label(egui::RichText::new(sec.body).size(12.0));
-                            });
-                            ui.add_space(6.0);
-                        }
-                    });
-                });
-            s.show_info_guide = guide_open;
-        }
-
-        // Modal: Update Ready to Install Prompt
-        let mut install_open = s.update_install_prompt_open;
-        if install_open {
-            let dl_ver = s
-                .update_downloaded_version
-                .clone()
-                .unwrap_or_else(|| "Latest".to_string());
-            let dl_path_opt = s.update_downloaded_path.clone();
-            egui::Window::new("Update Ready to Install")
-                .open(&mut install_open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .default_size([450.0, 190.0])
-                .show(ui.ctx(), |ui| {
-                    icon_card_title(
-                        ui,
-                        UiIcon::Download,
-                        egui::Color32::from_rgb(52, 211, 153),
-                        &format!("Agent Power Guard {} downloaded", dl_ver),
-                    );
-                    ui.add_space(4.0);
-                    if let Some(ref p) = dl_path_opt {
-                        ui.label(
-                            egui::RichText::new(format!("Saved to: {}", p.display()))
-                                .weak()
-                                .size(11.0),
-                        );
-                    }
-                    ui.add_space(6.0);
-                    ui.label("Install now and restart the app? Once restarted, the Updates tab will reflect the new version.");
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if icon_button(
-                            ui,
-                            UiIcon::Check,
-                            egui::Color32::WHITE,
-                            "Install & Restart Now",
-                            Some(egui::Color32::from_rgb(16, 185, 129)),
-                        )
-                        .clicked()
-                        {
-                            if let Some(ref p) = dl_path_opt {
-                                if let Err(err) = install_downloaded_update(p) {
-                                    s.update_check_status_msg = Some(err.clone());
-                                    s.set_toast(err);
-                                }
-                            }
-                        }
-                        if ui.button("Later").clicked() {
-                            s.update_install_prompt_open = false;
-                        }
-                    });
-                });
-            if !install_open {
-                s.update_install_prompt_open = false;
-            }
-        }
-
-        // Modal: Uninstall Software Confirmation
-        let mut uninstall_open = s.show_uninstall_modal;
-        if uninstall_open {
-            egui::Window::new("Uninstall Agent Power Guard")
-                .open(&mut uninstall_open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .default_size([450.0, 210.0])
-                .show(ui.ctx(), |ui| {
-                    icon_card_title(
-                        ui,
-                        UiIcon::Trash,
-                        egui::Color32::from_rgb(248, 113, 113),
-                        "Confirm Uninstall",
-                    );
-                    ui.add_space(4.0);
-                    ui.label("This disables startup registration, stops/removes any background service, and launches the uninstaller (or deletes the portable executable).");
-                    ui.add_space(6.0);
-                    ui.checkbox(
-                        &mut s.uninstall_wipe_data,
-                        "Also delete saved configuration, API token, energy history, and block history",
-                    );
-                    if let Some(ref msg) = s.uninstall_status_msg {
-                        ui.label(egui::RichText::new(msg).color(egui::Color32::RED));
-                    }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if icon_button(
-                            ui,
-                            UiIcon::Trash,
-                            egui::Color32::WHITE,
-                            "Confirm Uninstall",
-                            Some(egui::Color32::from_rgb(185, 28, 28)),
-                        )
-                        .clicked()
-                        {
-                            if let Err(err) = execute_software_uninstall(s.uninstall_wipe_data) {
-                                s.uninstall_status_msg = Some(err);
-                            }
-                        }
-                        if ui.button("Cancel").clicked() {
-                            s.show_uninstall_modal = false;
-                        }
-                    });
-                });
-            if !uninstall_open {
-                s.show_uninstall_modal = false;
-            }
-        }
-
-        // Modal: Custom Hardware Watt Calculator & AI Estimator (Clean 4-Step Wizard)
-        let mut calc_open = s.show_watt_calc_modal;
-        if calc_open {
-            let state_arc = self.state.clone();
-            let content_rect = ui.ctx().content_rect();
-            let modal_w = (content_rect.width() - 36.0).clamp(300.0, 820.0);
-            let modal_h = (content_rect.height() - 40.0).clamp(340.0, 720.0);
-            egui::Window::new("Hardware Watt Calculator & AI Estimator")
-                .open(&mut calc_open)
-                .collapsible(false)
-                .constrain_to(content_rect)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size([modal_w, modal_h])
-                .show(ui.ctx(), |ui| {
-                    let inner_w = (modal_w - 30.0).max(240.0);
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.set_width(inner_w);
-                        ui.set_max_width(inner_w);
-                        let dark = ui.visuals().dark_mode;
-                        let mut any_spec_edited = false;
-
-                        if !s.detected_specs.fetched && !s.watt_calc.manual_wizard_unlocked {
-                            app_card_frame(ui).show(ui, |ui| {
-                                ui.set_width((inner_w - 34.0).max(220.0));
-                                ui.add_space(48.0);
-                                ui.vertical_centered(|ui| {
-                                    draw_icon_inline(ui, 34.0, egui::Color32::from_rgb(56, 189, 248), UiIcon::Cpu);
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        egui::RichText::new("Fetch Your Device Hardware Specs")
-                                            .strong()
-                                            .size(18.0),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(
-                                                "Click below to scan motherboard, CPU, RAM sticks, physical storage drives, GPU, displays, Wi-Fi/LAN, Bluetooth, audio/mic, USB peripherals & RGB controllers.",
-                                            )
-                                            .weak()
-                                            .size(12.5),
-                                        )
-                                        .wrap(),
-                                    );
-                                    ui.add_space(18.0);
-                                    if s.watt_calc.spec_fetch_in_progress {
-                                        ui.spinner();
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            egui::RichText::new("Scanning device hardware... Please wait.")
-                                                .strong()
-                                                .color(egui::Color32::from_rgb(56, 189, 248)),
-                                        );
-                                    } else {
-                                        let fetch_btn = ui.add_sized(
-                                            [240.0, 42.0],
-                                            egui::Button::new(
-                                                egui::RichText::new("Fetch Device Details")
-                                                    .strong()
-                                                    .size(15.0)
-                                                    .color(egui::Color32::WHITE),
-                                            )
-                                            .fill(egui::Color32::from_rgb(37, 99, 235))
-                                            .corner_radius(10.0),
-                                        );
-                                        if fetch_btn.clicked() {
-                                            trigger_spec_fetch_locked(&mut s, state_arc.clone());
-                                        }
-                                        ui.add_space(12.0);
-                                        if ui
-                                            .button(
-                                                egui::RichText::new("Skip scan & enter specs manually")
-                                                    .weak()
-                                                    .size(12.0),
-                                            )
-                                            .clicked()
-                                        {
-                                            s.watt_calc.manual_wizard_unlocked = true;
-                                        }
-                                    }
-                                });
-                                ui.add_space(48.0);
-                            });
-                            return;
-                        }
-
-                        // STEP 1: Auto-Fetch & Color-Coded Editable Hardware Bubbles
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((inner_w - 34.0).max(220.0));
-                            ui.horizontal_wrapped(|ui| {
-                                icon_card_title(
-                                    ui,
-                                    UiIcon::Cpu,
-                                    egui::Color32::from_rgb(56, 189, 248),
-                                    "Step 1: System Specs & Editable Hardware Bubbles",
-                                );
-                                ui.add_space(8.0);
-                                if s.watt_calc.spec_fetch_in_progress {
-                                    ui.label("Detecting hardware...");
-                                } else if icon_button(
-                                    ui,
-                                    UiIcon::Search,
-                                    egui::Color32::WHITE,
-                                    "Re-Fetch Device Specs",
-                                    Some(egui::Color32::from_rgb(37, 99, 235)),
-                                )
-                                .clicked()
-                                {
-                                    trigger_spec_fetch_locked(&mut s, state_arc.clone());
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "Click any colored bubble to edit, 'x' to remove unused items (e.g. paired phones/virtual audio), or '+ Add' to append fans, ARGB strips, speakers, or custom parts.",
-                                )
-                                .weak()
-                                .size(11.0),
-                            );
-                            ui.add_space(6.0);
-
-                            {
-                                let guard = &mut *s;
-                                let specs = &mut guard.detected_specs;
-                                let calc = &mut guard.watt_calc;
-                                let edit_target = &mut calc.spec_edit_target;
-                                let edit_buf = &mut calc.spec_edit_buf;
-
-                                if specs.fetched {
-                                    let max_core_w = (ui.available_width() - 6.0).max(220.0);
-                                    let os_text = format!(
-                                        "{} ({})",
-                                        specs.os_name,
-                                        if specs.is_laptop { "Laptop" } else { "Desktop" }
-                                    );
-                                    if specs.ram_details.is_empty() && specs.ram_gb > 0.0 {
-                                        specs.ram_details = format!("{:.1} GB", specs.ram_gb);
-                                    }
-                                    let core_pill_w = |cat: &str, prefix: &str, val: &str| -> f32 {
-                                        if edit_target.as_ref().is_some_and(|(k, _)| k == cat) {
-                                            340.0f32.min(max_core_w)
-                                        } else {
-                                            let shown = if val.trim().is_empty() {
-                                                "Unknown (click to edit)"
-                                            } else {
-                                                val
-                                            };
-                                            (measure_text_px(ui, &format!("{}: {}", prefix, shown), 11.5) + 30.0)
-                                                .min(max_core_w)
-                                        }
-                                    };
-                                    let core_widths = [
-                                        (measure_text_px(ui, &os_text, 11.5) + 22.0).min(max_core_w),
-                                        core_pill_w("core:board", "Board", &specs.motherboard),
-                                        core_pill_w("core:cpu", "CPU", &specs.cpu_brand),
-                                        core_pill_w("core:ram", "RAM", &specs.ram_details),
-                                        core_pill_w("core:gpu", "GPU", &specs.gpu_name),
-                                    ];
-                                    let core_rows = pack_pill_rows(&core_widths, max_core_w, 6.0);
-                                    for row in core_rows {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            for tok in row {
-                                                match tok {
-                                                    0 => {
-                                                        let (os_fill, os_stroke, os_txt) = spec_bubble_colors(
-                                                            dark,
-                                                            egui::Color32::from_rgb(100, 116, 139),
-                                                        );
-                                                        egui::Frame::new()
-                                                            .fill(os_fill)
-                                                            .stroke(egui::Stroke::new(1.0, os_stroke))
-                                                            .corner_radius(11.0)
-                                                            .inner_margin(egui::Margin::symmetric(9, 4))
-                                                            .show(ui, |ui| {
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(&os_text)
-                                                                            .size(11.5)
-                                                                            .color(os_txt),
-                                                                    )
-                                                                    .extend(),
-                                                                );
-                                                            });
-                                                    }
-                                                    1 => {
-                                                        any_spec_edited |= render_core_spec_pill(
-                                                            ui,
-                                                            dark,
-                                                            max_core_w,
-                                                            "core:board",
-                                                            "Board",
-                                                            egui::Color32::from_rgb(34, 211, 238),
-                                                            &mut specs.motherboard,
-                                                            edit_target,
-                                                            edit_buf,
-                                                        );
-                                                    }
-                                                    2 => {
-                                                        any_spec_edited |= render_core_spec_pill(
-                                                            ui,
-                                                            dark,
-                                                            max_core_w,
-                                                            "core:cpu",
-                                                            "CPU",
-                                                            egui::Color32::from_rgb(59, 130, 246),
-                                                            &mut specs.cpu_brand,
-                                                            edit_target,
-                                                            edit_buf,
-                                                        );
-                                                    }
-                                                    3 => {
-                                                        any_spec_edited |= render_core_spec_pill(
-                                                            ui,
-                                                            dark,
-                                                            max_core_w,
-                                                            "core:ram",
-                                                            "RAM",
-                                                            egui::Color32::from_rgb(139, 92, 246),
-                                                            &mut specs.ram_details,
-                                                            edit_target,
-                                                            edit_buf,
-                                                        );
-                                                    }
-                                                    _ => {
-                                                        any_spec_edited |= render_core_spec_pill(
-                                                            ui,
-                                                            dark,
-                                                            max_core_w,
-                                                            "core:gpu",
-                                                            "GPU",
-                                                            egui::Color32::from_rgb(236, 72, 153),
-                                                            &mut specs.gpu_name,
-                                                            edit_target,
-                                                            edit_buf,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-                                    ui.add_space(4.0);
-                                }
-
-                                any_spec_edited |= render_spec_bubble_category(
-                                    ui,
-                                    dark,
-                                    "storage",
-                                    "Storage Drives",
-                                    egui::Color32::from_rgb(245, 158, 11),
-                                    &mut specs.storage_drives,
-                                    edit_target,
-                                    edit_buf,
-                                    "No physical drives listed yet",
-                                    "e.g. Samsung 980 PRO 1TB NVMe",
-                                );
-                                ui.add_space(4.0);
-
-                                let mons_changed = render_spec_bubble_category(
-                                    ui,
-                                    dark,
-                                    "monitors",
-                                    "Displays",
-                                    egui::Color32::from_rgb(16, 185, 129),
-                                    &mut specs.monitors,
-                                    edit_target,
-                                    edit_buf,
-                                    "None auto-detected",
-                                    "e.g. LG 27GP850 1440p",
-                                );
-                                if mons_changed {
-                                    any_spec_edited = true;
-                                    if !specs.monitors.is_empty() {
-                                        calc.monitor_count = specs.monitors.len() as u32;
-                                        calc.monitor_models_note = specs.monitors.join(", ");
-                                    } else {
-                                        calc.monitor_models_note = "None".to_string();
-                                    }
-                                }
-                                ui.add_space(4.0);
-
-                                any_spec_edited |= render_spec_bubble_category(
-                                    ui,
-                                    dark,
-                                    "network",
-                                    "Wi-Fi / LAN",
-                                    egui::Color32::from_rgb(14, 165, 233),
-                                    &mut specs.network_adapters,
-                                    edit_target,
-                                    edit_buf,
-                                    "None detected",
-                                    "e.g. Intel AX210 Wi-Fi 6E",
-                                );
-                                ui.add_space(4.0);
-
-                                any_spec_edited |= render_spec_bubble_category(
-                                    ui,
-                                    dark,
-                                    "bluetooth",
-                                    "Bluetooth",
-                                    egui::Color32::from_rgb(99, 102, 241),
-                                    &mut specs.bluetooth_devices,
-                                    edit_target,
-                                    edit_buf,
-                                    "None detected",
-                                    "e.g. Bluetooth Adapter",
-                                );
-                                ui.add_space(4.0);
-
-                                any_spec_edited |= render_spec_bubble_category(
-                                    ui,
-                                    dark,
-                                    "audio",
-                                    "Audio / Mic / DAC",
-                                    egui::Color32::from_rgb(168, 85, 247),
-                                    &mut specs.audio_devices,
-                                    edit_target,
-                                    edit_buf,
-                                    "None detected",
-                                    "e.g. Fifine Mic / Edifier Speakers",
-                                );
-                                ui.add_space(4.0);
-
-                                any_spec_edited |= render_spec_bubble_category(
-                                    ui,
-                                    dark,
-                                    "usb",
-                                    "USB & Peripherals",
-                                    egui::Color32::from_rgb(20, 184, 166),
-                                    &mut specs.usb_peripherals,
-                                    edit_target,
-                                    edit_buf,
-                                    "Standard mouse/keyboard",
-                                    "e.g. Mechanical Keyboard / UPS",
-                                );
-                                ui.add_space(4.0);
-
-                                any_spec_edited |= render_spec_bubble_category(
-                                    ui,
-                                    dark,
-                                    "cabinet",
-                                    "Cabinet Cooling, Fans & ARGB",
-                                    egui::Color32::from_rgb(244, 63, 94),
-                                    &mut specs.cabinet_cooling,
-                                    edit_target,
-                                    edit_buf,
-                                    "Use Step 2 or + Add for case fans / ARGB / AIO",
-                                    "e.g. 3x 120mm ARGB Fans",
-                                );
-                            }
-                        });
-
-                        ui.add_space(8.0);
-
-                        // STEP 2: Missing Hardware Inputs (SMPS, Fans/ARGB), Custom Watt Distribution & Tariff
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((inner_w - 34.0).max(220.0));
-                            icon_card_title(
-                                ui,
-                                UiIcon::Sliders,
-                                egui::Color32::from_rgb(16, 185, 129),
-                                "Step 2: Missing Details (SMPS, Case Fans / ARGB), Watt Distribution & Price",
-                            );
-                            ui.add_space(6.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("SMPS / PSU:").strong().size(12.0));
-                                ui.add(egui::TextEdit::singleline(&mut s.watt_calc.smps_model_note).desired_width(210.0));
-                                ui.horizontal(|ui| {
-                                    ui.label("Rated:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.psu_wattage).range(45..=2000).suffix(" W"));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Efficiency:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.psu_efficiency_pct).range(60.0..=96.0).suffix("%"));
-                                });
-                            });
-                            ui.add_space(5.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("Monitors:").strong().size(12.0));
-                                ui.horizontal(|ui| {
-                                    ui.label("Count:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.monitor_count).range(1..=6));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Models:");
-                                    ui.add(egui::TextEdit::singleline(&mut s.watt_calc.monitor_models_note).desired_width(220.0));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Each:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.monitor_each_w).range(5.0..=200.0).suffix(" W"));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Wall Meter (0 = calc):");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.wall_meter_override_w).range(0.0..=1500.0).suffix(" W"));
-                                });
-                            });
-                            ui.add_space(5.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("Cabinet Cooling & ARGB:").strong().size(12.0).color(egui::Color32::from_rgb(244, 63, 94)));
-                                ui.horizontal(|ui| {
-                                    ui.label("Case Fans:");
-                                    if ui.add(egui::DragValue::new(&mut s.watt_calc.case_fan_count).range(0..=20)).changed() {
-                                        any_spec_edited = true;
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("ARGB Fans:");
-                                    if ui.add(egui::DragValue::new(&mut s.watt_calc.argb_fan_count).range(0..=20)).changed() {
-                                        any_spec_edited = true;
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Cooler:");
-                                    let cooler_selected = s.watt_calc.cooler_type.clone();
-                                    egui::ComboBox::from_id_salt("calc_cooler_combo")
-                                        .selected_text(cooler_selected)
-                                        .width(175.0)
-                                        .show_ui(ui, |ui| {
-                                            for opt in [
-                                                "Stock / Tower Air Cooler",
-                                                "Dual-Tower Air Cooler",
-                                                "120mm AIO Liquid Cooler",
-                                                "240mm AIO Liquid Cooler",
-                                                "360mm AIO Liquid Cooler",
-                                                "Custom Water Loop",
-                                                "Laptop Internal Cooling",
-                                            ] {
-                                                if ui.selectable_label(s.watt_calc.cooler_type == opt, opt).clicked() {
-                                                    s.watt_calc.cooler_type = opt.to_string();
-                                                    any_spec_edited = true;
-                                                }
-                                            }
-                                        });
-                                });
-                                if ui.checkbox(&mut s.watt_calc.has_rgb_strips_or_hub, "ARGB Hub / LED Strips").changed() {
-                                    any_spec_edited = true;
-                                }
-                            });
-                            ui.add_space(4.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("Quick Add:").weak().size(11.5));
-                                for (btn_lbl, target_cat, entry) in [
-                                    ("+ 3x 120mm ARGB Fans", "cabinet", "3x 120mm ARGB Case Fans"),
-                                    ("+ 240mm AIO", "cabinet", "240mm AIO Liquid Cooler"),
-                                    ("+ LED Strip / Hub", "cabinet", "ARGB Controller Hub & LED Strips"),
-                                    ("+ 2.1 Speakers", "audio", "2.1 Desktop Speakers"),
-                                    ("+ UPS Backup", "usb", "Desktop UPS Battery Backup"),
-                                ] {
-                                    if ui.small_button(btn_lbl).clicked() {
-                                        let dest = match target_cat {
-                                            "cabinet" => &mut s.detected_specs.cabinet_cooling,
-                                            "audio" => &mut s.detected_specs.audio_devices,
-                                            _ => &mut s.detected_specs.usb_peripherals,
-                                        };
-                                        if !dest.iter().any(|x| x.eq_ignore_ascii_case(entry)) {
-                                            dest.push(entry.to_string());
-                                            any_spec_edited = true;
-                                        }
-                                    }
-                                }
-                            });
-                            ui.add_space(5.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("Extra Notes:").strong().size(12.0));
-                                let note_w = (ui.available_width() - 95.0).clamp(180.0, 560.0);
-                                if ui.add(egui::TextEdit::singleline(&mut s.watt_calc.extra_gear_note).desired_width(note_w)).changed() {
-                                    any_spec_edited = true;
-                                }
-                            });
-                            ui.add_space(5.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("Component Idle (W):").strong().size(12.0));
-                                ui.horizontal(|ui| {
-                                    ui.label("CPU:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.cpu_idle_w).range(1.0..=300.0).suffix("W"));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("GPU:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.gpu_idle_w).range(0.0..=300.0).suffix("W"));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Board/RAM/Fans:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.mobo_ram_ssd_fans_w).range(2.0..=150.0).suffix("W"));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Extras:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.peripherals_w).range(0.0..=100.0).suffix("W"));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Sleep:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.sleep_watts).range(0.5..=50.0).suffix("W"));
-                                });
-                            });
-                            ui.add_space(5.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("Usage & Electricity Rate:").strong().size(12.0));
-                                ui.horizontal(|ui| {
-                                    ui.label("Active/day:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.daily_active_hours).range(0.0..=24.0).speed(0.5).suffix("h"));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Sleep/day:");
-                                    ui.add(egui::DragValue::new(&mut s.watt_calc.daily_idle_sleep_hours).range(0.0..=24.0).speed(0.5).suffix("h"));
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Currency:");
-                                    let selected_lbl = MAJOR_CURRENCIES
-                                        .iter()
-                                        .find(|c| c.symbol == s.config.currency_symbol)
-                                        .map(|c| c.code.to_string())
-                                        .unwrap_or_else(|| s.config.currency_symbol.clone());
-                                    egui::ComboBox::from_id_salt("calc_currency_combo")
-                                        .selected_text(selected_lbl)
-                                        .width(86.0)
-                                        .show_ui(ui, |ui| {
-                                            for c in MAJOR_CURRENCIES {
-                                                if ui.selectable_label(s.config.currency_symbol == c.symbol, c.label).clicked() {
-                                                    s.config.currency_symbol = c.symbol.to_string();
-                                                    s.custom_currency_input = c.symbol.to_string();
-                                                    s.config_dirty = true;
-                                                }
-                                            }
-                                        });
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("Rate/kWh:");
-                                    let csym = s.config.currency_symbol.clone();
-                                    if ui.add(egui::DragValue::new(&mut s.config.electricity_rate_kwh).prefix(&csym).suffix("/kWh").range(0.01..=50000.0).speed(0.1)).changed() {
-                                        s.config_dirty = true;
-                                        any_spec_edited = true;
-                                    }
-                                });
-                            });
-
-                            if any_spec_edited && !s.watt_calc.generated_prompt.is_empty() {
-                                s.watt_calc.generated_prompt = build_ai_watt_prompt(
-                                    &s.detected_specs,
-                                    &s.watt_calc,
-                                    &s.config.currency_symbol,
-                                    s.config.electricity_rate_kwh,
-                                );
-                            }
-
-                            ui.add_space(6.0);
-                            let bd = s.watt_calc.compute_breakdown();
-                            let cur = s.config.currency_symbol.clone();
-                            let co2_kg = get_carbon_factor_kg(&s.config);
-                            let proj = compute_power_projection(
-                                bd.total_active_watts,
-                                bd.total_monitor_watts,
-                                bd.sleep_watts,
-                                s.config.electricity_rate_kwh,
-                                co2_kg,
-                                s.watt_calc.daily_active_hours,
-                                s.watt_calc.daily_idle_sleep_hours,
-                            );
-                            app_subcard_frame(ui).show(ui, |ui| {
-                                ui.set_width((inner_w - 64.0).max(180.0));
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!(
-                                            "Active Total: {:.0} W (PC Wall {:.0} W + Monitors {:.0} W)  |  Display Off: {:.0} W  |  Sleep: {:.1} W",
-                                            bd.total_active_watts, bd.wall_pc_watts, bd.total_monitor_watts, proj.display_off_watts, bd.sleep_watts
-                                        ))
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(52, 211, 153)),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!(
-                                            "Daily Protected Cost: {}{:.2}/day ({:.2} kWh)  |  Est. Savings: {}{:.2}/day  |  {}{:.1}/month  |  {}{:.0}/year",
-                                            cur, proj.daily_guard_cost, proj.daily_with_guard_kwh, cur, proj.daily_saved_cost, cur, proj.monthly_saved_cost, cur, proj.yearly_saved_cost
-                                        ))
-                                        .size(12.0)
-                                        .color(egui::Color32::from_rgb(147, 197, 253)),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            if icon_button(
-                                ui,
-                                UiIcon::Check,
-                                egui::Color32::WHITE,
-                                "Apply Calculated Watts to Dashboard",
-                                Some(egui::Color32::from_rgb(16, 185, 129)),
-                            )
-                            .clicked()
-                            {
-                                s.config.active_watts = bd.total_active_watts.max(20.0);
-                                s.config.monitor_watts = bd.total_monitor_watts.max(0.0);
-                                s.config.sleep_watts = bd.sleep_watts.max(0.5);
-                                s.config_dirty = true;
-                                s.set_toast("Applied custom wattage distribution to Energy Dashboard.");
-                            }
-                        });
-
-                        ui.add_space(8.0);
-
-                        // STEP 3: Generate Prompt & Reliable Clipboard Copy
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((inner_w - 34.0).max(220.0));
-                            ui.horizontal_wrapped(|ui| {
-                                icon_card_title(
-                                    ui,
-                                    UiIcon::Bolt,
-                                    egui::Color32::from_rgb(245, 158, 11),
-                                    "Step 3: Generate AI Prompt (Use Any AI Chat)",
-                                );
-                                ui.add_space(8.0);
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Refresh,
-                                    egui::Color32::from_rgb(245, 158, 11),
-                                    "Generate Prompt",
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    let prompt = build_ai_watt_prompt(
-                                        &s.detected_specs,
-                                        &s.watt_calc,
-                                        &s.config.currency_symbol,
-                                        s.config.electricity_rate_kwh,
-                                    );
-                                    s.watt_calc.generated_prompt = prompt;
-                                    s.set_toast("AI prompt updated with current specs & rates.");
-                                }
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Copy,
-                                    egui::Color32::WHITE,
-                                    "Copy Prompt",
-                                    Some(egui::Color32::from_rgb(37, 99, 235)),
-                                )
-                                .clicked()
-                                {
-                                    if s.watt_calc.generated_prompt.is_empty() {
-                                        s.watt_calc.generated_prompt = build_ai_watt_prompt(
-                                            &s.detected_specs,
-                                            &s.watt_calc,
-                                            &s.config.currency_symbol,
-                                            s.config.electricity_rate_kwh,
-                                        );
-                                    }
-                                    copy_text_reliable(ui.ctx(), &s.watt_calc.generated_prompt);
-                                    s.set_toast("Prompt copied to system clipboard. Paste into ChatGPT, Claude, or Gemini.");
-                                }
-                            });
-                            ui.add_space(4.0);
-                            if s.watt_calc.generated_prompt.is_empty() {
-                                s.watt_calc.generated_prompt = build_ai_watt_prompt(
-                                    &s.detected_specs,
-                                    &s.watt_calc,
-                                    &s.config.currency_symbol,
-                                    s.config.electricity_rate_kwh,
-                                );
-                            }
-                            let box_w = (inner_w - 42.0).max(200.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("ai_prompt_scroll")
-                                .max_height(130.0)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut s.watt_calc.generated_prompt)
-                                            .code_editor()
-                                            .desired_rows(6)
-                                            .desired_width(box_w),
-                                    );
-                                });
-                        });
-
-                        ui.add_space(8.0);
-
-                        // STEP 4: Paste AI JSON Response & Auto-Apply
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((inner_w - 34.0).max(220.0));
-                            ui.horizontal_wrapped(|ui| {
-                                icon_card_title(
-                                    ui,
-                                    UiIcon::Download,
-                                    egui::Color32::from_rgb(168, 85, 247),
-                                    "Step 4: Paste AI Response & Calculate All Savings",
-                                );
-                                ui.add_space(8.0);
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Copy,
-                                    egui::Color32::from_rgb(168, 85, 247),
-                                    "Paste Clipboard",
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    if let Some(clip_txt) = read_os_clipboard() {
-                                        s.watt_calc.ai_response_input = clip_txt;
-                                        s.set_toast("Pasted clipboard into AI response box.");
-                                    } else {
-                                        s.set_toast("Clipboard is empty.");
-                                    }
-                                }
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Check,
-                                    egui::Color32::WHITE,
-                                    "Apply AI Response",
-                                    Some(egui::Color32::from_rgb(124, 58, 237)),
-                                )
-                                .clicked()
-                                {
-                                    let raw = s.watt_calc.ai_response_input.clone();
-                                    match parse_ai_watt_response(&raw) {
-                                        Ok(parsed) => {
-                                            if let Some(v) = parsed.cpu_idle_w {
-                                                s.watt_calc.cpu_idle_w = v;
-                                            }
-                                            if let Some(v) = parsed.gpu_idle_w {
-                                                s.watt_calc.gpu_idle_w = v;
-                                            }
-                                            if let Some(v) = parsed.mobo_ram_ssd_fans_w {
-                                                s.watt_calc.mobo_ram_ssd_fans_w = v;
-                                            }
-                                            if let Some(v) = parsed.peripherals_w {
-                                                s.watt_calc.peripherals_w = v;
-                                            }
-                                            if let Some(v) = parsed.psu_efficiency_pct {
-                                                s.watt_calc.psu_efficiency_pct = v;
-                                            }
-                                            if let Some(v) = parsed.active_watts {
-                                                s.config.active_watts = v;
-                                            }
-                                            if let Some(v) = parsed.monitor_watts {
-                                                s.config.monitor_watts = v;
-                                                let cnt = s.watt_calc.monitor_count.max(1) as f32;
-                                                s.watt_calc.monitor_each_w = v / cnt;
-                                            }
-                                            if let Some(v) = parsed.sleep_watts {
-                                                s.config.sleep_watts = v;
-                                                s.watt_calc.sleep_watts = v;
-                                            }
-                                            if let Some(sym) = parsed.currency_symbol {
-                                                s.config.currency_symbol = normalize_currency_input(&sym);
-                                                s.custom_currency_input = s.config.currency_symbol.clone();
-                                            }
-                                            if let Some(rate) = parsed.electricity_rate_kwh {
-                                                s.config.electricity_rate_kwh = rate;
-                                            }
-                                            if let Some(notes) = parsed.notes {
-                                                s.watt_calc.ai_notes = notes;
-                                            }
-                                            s.config_dirty = true;
-                                            s.watt_calc.ai_parse_status = Some(format!(
-                                                "Applied: Active {:.0}W, Monitor {:.0}W, Sleep {:.1}W, Rate {}{:.2}/kWh",
-                                                s.config.active_watts,
-                                                s.config.monitor_watts,
-                                                s.config.sleep_watts,
-                                                s.config.currency_symbol,
-                                                s.config.electricity_rate_kwh
-                                            ));
-                                            s.set_toast("AI estimate parsed and applied to Energy Dashboard.");
-                                        }
-                                        Err(err) => {
-                                            s.watt_calc.ai_parse_status = Some(format!("Error: {}", err));
-                                        }
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            let box_w = (inner_w - 42.0).max(200.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("ai_resp_scroll")
-                                .max_height(110.0)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut s.watt_calc.ai_response_input)
-                                            .code_editor()
-                                            .desired_rows(5)
-                                            .desired_width(box_w)
-                                            .hint_text("Paste AI JSON response here, e.g. {\"active_watts\": 115, \"monitor_watts\": 25, \"sleep_watts\": 3, \"currency_symbol\": \"₹\", \"electricity_rate_kwh\": 9.0}"),
-                                    );
-                                });
-                            if let Some(ref st) = s.watt_calc.ai_parse_status {
-                                ui.add_space(4.0);
-                                ui.label(egui::RichText::new(st).strong().color(egui::Color32::from_rgb(52, 211, 153)));
-                            }
-                            if !s.watt_calc.ai_notes.is_empty() {
-                                ui.label(egui::RichText::new(&s.watt_calc.ai_notes).weak().size(11.5));
-                            }
-                        });
-                    });
-                });
-            s.show_watt_calc_modal = calc_open;
-        }
-
-        // ====================================================================
-        // TOP CONTROL BAR & NAVIGATION
-        // ====================================================================
-        egui::Panel::top("top_bar").resizable(false).show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                // 3-Mode Operational Segmented Selector (§6)
-                let cur_mode = s.operational_mode;
-                for (mode, label, active_rgb, icon) in [
-                    (
-                        OperationalMode::SmartGuard,
-                        "Smart Guard",
-                        egui::Color32::from_rgb(22, 163, 74),
-                        UiIcon::Shield,
-                    ),
-                    (
-                        OperationalMode::GuardOff,
-                        "Guard Off",
-                        egui::Color32::from_rgb(71, 85, 105),
-                        UiIcon::Pause,
-                    ),
-                    (
-                        OperationalMode::BestPerformance,
-                        "Best Performance",
-                        egui::Color32::from_rgb(217, 119, 6),
-                        UiIcon::Bolt,
-                    ),
-                ] {
-                    let selected = cur_mode == mode;
-                    let fill = if selected { Some(active_rgb) } else { None };
-                    if icon_button(ui, icon, active_rgb, label, fill).clicked() && !selected {
-                        s.set_operational_mode(mode, None);
-                    }
-                }
-
-                if cur_mode == OperationalMode::BestPerformance {
-                    ui.label("Timer:");
-                    if ui.small_button("1h").clicked() {
-                        s.set_operational_mode(OperationalMode::BestPerformance, Some(1));
-                    }
-                    if ui.small_button("2h").clicked() {
-                        s.set_operational_mode(OperationalMode::BestPerformance, Some(2));
-                    }
-                    if ui.small_button("Unlimited").clicked() {
-                        s.set_operational_mode(OperationalMode::BestPerformance, None);
-                    }
-                }
-
-                if icon_button(
-                    ui,
-                    UiIcon::Info,
-                    egui::Color32::from_rgb(96, 165, 250),
-                    "Guide",
-                    None,
-                )
-                .on_hover_text("Open how Agent Power Guard modes & intent detection work")
-                .clicked()
-                {
-                    s.show_info_guide = !s.show_info_guide;
-                }
-
-                ui.separator();
-
-                // Live Countdown Progress Bar
-                let fraction = if s.countdown_max > 0 {
-                    (s.countdown_secs as f32 / s.countdown_max as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-
-                let progress_label = match s.operational_mode {
-                    OperationalMode::GuardOff => "GUARD OFF (OS Plan)".to_string(),
-                    OperationalMode::BestPerformance => "LOCKED AWAKE".to_string(),
-                    OperationalMode::SmartGuard => {
-                        if s.all_conditions_pass {
-                            format!(
-                                "Sleeping in: {} / {}",
-                                format_time_compact(s.countdown_secs),
-                                format_time_compact(s.countdown_max)
-                            )
-                        } else {
-                            format!("HOLD ({})", format_time_compact(s.countdown_max))
-                        }
-                    }
-                };
-
-                let pbar = egui::ProgressBar::new(fraction)
-                    .text(egui::RichText::new(progress_label).strong())
-                    .animate(s.all_conditions_pass && s.operational_mode == OperationalMode::SmartGuard);
-
-                ui.add_sized([(ui.available_width() - 370.0).max(140.0), 22.0], pbar);
-
-                ui.separator();
-
-                // Quick Action Buttons
-                if icon_button(ui, UiIcon::Sleep, egui::Color32::from_rgb(147, 197, 253), "Sleep", None).clicked() {
-                    s.set_toast("Executing sleep now via OS power call...");
-                    let ok = sleep_now();
-                    if !ok {
-                        s.set_toast("Sleep call failed. Check OS sleep permissions / powercfg.");
-                    }
-                }
-
-                if icon_button(ui, UiIcon::Clock, egui::Color32::from_rgb(56, 189, 248), "15s Test", None).clicked() {
-                    s.config.idle_threshold_secs = 15;
-                    s.config.monitor_timeout_mins = 1;
-                    s.config.active_mode = PowerMode::Custom;
-                    s.countdown_secs = 15;
-                    s.countdown_max = 15;
-                    s.config_dirty = true;
-                    apply_monitor_timeout(1);
-                    s.set_toast("15s Test active (sleep 15s, display off 1m).");
-                }
-
-                if icon_button(ui, UiIcon::Sliders, egui::Color32::from_rgb(148, 163, 184), "Power Plan", None).clicked() {
-                    apply_optimal_power_plan(s.config.monitor_timeout_mins);
-                    s.set_toast("Optimal Power Plan applied.");
-                }
-
-                if icon_button(ui, UiIcon::Tray, egui::Color32::from_rgb(148, 163, 184), "Tray", None).clicked() {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                    flush_working_set();
-                    s.set_toast("Minimized to system tray. Active in background.");
-                }
-
-                let (theme_lbl, theme_ic, theme_col) = if s.config.dark_mode {
-                    ("Light", UiIcon::Sun, egui::Color32::from_rgb(251, 191, 36))
-                } else {
-                    ("Dark", UiIcon::Moon, egui::Color32::from_rgb(99, 102, 241))
-                };
-                if icon_button(ui, theme_ic, theme_col, theme_lbl, None).clicked() {
-                    s.config.dark_mode = !s.config.dark_mode;
-                    s.config_dirty = true;
-                }
-            });
-
-            // Status note directly under 3-mode selector + live Intent & Stage 1 badge (§6)
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(s.operational_mode.status_note())
-                        .weak()
-                        .size(11.5),
-                );
-                ui.separator();
-                ui.label(
-                    egui::RichText::new(format!("Intent: {}", s.intent.display_label()))
-                        .strong()
-                        .color(egui::Color32::from_rgb(96, 165, 250))
-                        .size(11.5),
-                );
-                ui.separator();
-                let stage1_txt = if s.defer_display_off_for_monitor_audio {
-                    "Display-off: Protected (Monitor Audio)".to_string()
-                } else if s.stage1_display_off_allowed {
-                    if !s.config.cond8_monitor_timeout_enabled {
-                        "Display-off: Disabled".to_string()
-                    } else if s.monitor_off_triggered_this_idle {
-                        "Display-off: Triggered".to_string()
-                    } else {
-                        format!(
-                            "Display-off: {}s / {}s",
-                            s.live_idle_secs,
-                            s.config.monitor_timeout_mins.saturating_mul(60)
-                        )
-                    }
-                } else {
-                    "Display-off: Held by Meeting / Active Video / Mode".to_string()
-                };
-                ui.label(egui::RichText::new(stage1_txt).weak().size(11.5));
-            });
-
-            // Best Performance explicit expiry reminder banner
-            if s.operational_mode == OperationalMode::BestPerformance {
-                let now_s = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let exp_msg = if let Some(u) = s.eval_state.best_perf_until_epoch_secs {
-                    format!("expires in {}m", u.saturating_sub(now_s) / 60)
-                } else {
-                    "no auto-expiry".to_string()
-                };
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(146, 64, 14))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(12, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            draw_icon_inline(ui, 15.0, egui::Color32::WHITE, UiIcon::Bolt);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "BEST PERFORMANCE ACTIVE: Sleep & display-off are locked off ({}).",
-                                    exp_msg
-                                ))
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                            );
-                            if ui.button("Return to Smart Guard").clicked() {
-                                s.set_operational_mode(OperationalMode::SmartGuard, None);
-                            }
-                        });
-                    });
-            }
-
-            // Passive Media Prompt / Lock In-App Banner (§5.3)
-            if s.media_prompt_active {
-                ui.add_space(4.0);
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(30, 58, 138))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(12, 5))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            draw_icon_inline(ui, 15.0, egui::Color32::from_rgb(191, 219, 254), UiIcon::Info);
-                            let label = if s.media_prompt_title.is_empty() {
-                                format!("Idle playback detected in {}. Keep PC awake for this session?", s.media_prompt_app)
-                            } else {
-                                format!("Playing \"{}\" in {}. Keep PC awake for this session?", s.media_prompt_title, s.media_prompt_app)
-                            };
-                            ui.label(egui::RichText::new(label).color(egui::Color32::WHITE).strong());
-                            if icon_button(ui, UiIcon::Check, egui::Color32::from_rgb(52, 211, 153), "Keep Awake", None).clicked() {
-                                s.apply_media_action(MediaPromptAction::KeepAwake);
-                            }
-                            if icon_button(ui, UiIcon::Sleep, egui::Color32::from_rgb(147, 197, 253), "Sleep Now", None).clicked() {
-                                let should_sleep = s.apply_media_action(MediaPromptAction::SleepNow);
-                                if should_sleep {
-                                    let _ = sleep_now();
-                                }
-                            }
-                            if ui.button("Hide").clicked() {
-                                s.apply_media_action(MediaPromptAction::Hide);
-                            }
-                        });
-                    });
-            } else if s.media_lock_active {
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(147, 197, 253), UiIcon::Lock);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Media session lock active ({}) — unlocks {}s after pause/stop",
-                            s.media_lock_app, s.config.media_pause_grace_secs
-                        ))
-                        .color(egui::Color32::from_rgb(147, 197, 253))
-                        .size(11.5),
-                    );
-                    if ui.small_button("Sleep Now / Release Lock").clicked() {
-                        let should_sleep = s.apply_media_action(MediaPromptAction::SleepNow);
-                        if should_sleep {
-                            let _ = sleep_now();
-                        }
-                    }
-                });
-            }
-
-            ui.add_space(4.0);
-
-            // Phase 2.3: Update Available Banner
-            if let Some(new_ver) = s.update_available.clone() {
-                let state_arc = self.state.clone();
-                let dl_ready = s.update_downloaded_version.as_deref() == Some(new_ver.as_str())
-                    && s.update_downloaded_path.is_some();
-                let dl_path = s.update_downloaded_path.clone();
-                let dl_busy = s.update_download_in_progress;
-
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(30, 58, 138))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(12, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            draw_icon_inline(ui, 15.0, egui::Color32::from_rgb(147, 197, 253), UiIcon::Download);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "New release available: {} (Installed: v{})",
-                                    new_ver,
-                                    env!("CARGO_PKG_VERSION")
-                                ))
-                                .strong()
-                                .color(egui::Color32::from_rgb(191, 219, 254)),
-                            );
-                            if dl_ready {
-                                if icon_button(ui, UiIcon::Check, egui::Color32::WHITE, "Install & Restart Now", Some(egui::Color32::from_rgb(16, 185, 129))).clicked() {
-                                    if let Some(ref p) = dl_path {
-                                        if let Err(err) = install_downloaded_update(p) {
-                                            s.set_toast(err);
-                                        }
-                                    }
-                                }
-                            } else if dl_busy {
-                                ui.label(
-                                    egui::RichText::new("Downloading update in background...")
-                                        .color(egui::Color32::from_rgb(191, 219, 254)),
-                                );
-                            } else if icon_button(ui, UiIcon::Download, egui::Color32::WHITE, "Update Now", Some(egui::Color32::from_rgb(37, 99, 235))).clicked() {
-                                trigger_update_download_locked(&mut s, state_arc, Some(new_ver));
-                            }
-                            if ui.button("View Releases").clicked() {
-                                open_url(
-                                    "https://github.com/Subham-Maity/agent-power-guard/releases",
-                                );
-                            }
-                        });
-                    });
-                ui.add_space(4.0);
-            }
-
-            // Tab Navigation Bar (with crisp vector icons)
-            ui.horizontal_wrapped(|ui| {
-                for (tab, label, icon, col) in [
-                    (ActiveTab::Guard, "Watchdog & Presets", UiIcon::Shield, egui::Color32::from_rgb(52, 211, 153)),
-                    (ActiveTab::History, "Block History", UiIcon::History, egui::Color32::from_rgb(245, 158, 11)),
-                    (ActiveTab::Energy, "Energy Savings", UiIcon::Coin, egui::Color32::from_rgb(56, 189, 248)),
-                    (ActiveTab::Diagnostic, "Test & Report", UiIcon::Activity, egui::Color32::from_rgb(244, 63, 94)),
-                    (ActiveTab::Notifications, "Alerts & Updates", UiIcon::Bell, egui::Color32::from_rgb(168, 85, 247)),
-                    (ActiveTab::Remote, "Remote", UiIcon::Globe, egui::Color32::from_rgb(96, 165, 250)),
-                ] {
-                    let active = s.active_tab == tab;
-                    let rt = egui::RichText::new(format!("    {}", label)).strong();
-                    let resp = ui.selectable_label(active, rt);
-                    let r = egui::Rect::from_center_size(
-                        egui::pos2(resp.rect.left() + 11.0, resp.rect.center().y),
-                        egui::vec2(13.0, 13.0),
-                    );
-                    let ic = if active { egui::Color32::WHITE } else { col };
-                    paint_icon(&ui.painter_at(resp.rect), r, ic, icon);
-                    if resp.clicked() {
-                        s.active_tab = tab;
-                    }
-                }
-            });
-
-            // Feature 4: Grace Period Imminent Sleep Alert Banner
-            if s.grace_active {
-                ui.add_space(4.0);
-                let grace_frame = egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(180, 83, 9))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(12, 6));
-                grace_frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        draw_icon_inline(ui, 15.0, egui::Color32::WHITE, UiIcon::Warning);
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "SLEEP IMMINENT: PC sleeping in {} seconds!",
-                                s.countdown_secs
-                            ))
-                            .strong()
-                            .color(egui::Color32::WHITE),
-                        );
-                        if icon_button(
-                            ui,
-                            UiIcon::Clock,
-                            egui::Color32::from_rgb(15, 23, 42),
-                            "Postpone (+15m)",
-                            None,
-                        )
-                        .clicked()
-                        {
-                            s.postponed_until = Some(Instant::now() + Duration::from_secs(15 * 60));
-                            s.set_toast("Sleep postponed for 15 minutes.");
-                        }
-                        if icon_button(
-                            ui,
-                            UiIcon::Bolt,
-                            egui::Color32::WHITE,
-                            "Sleep Immediately",
-                            Some(egui::Color32::from_rgb(153, 27, 27)),
-                        )
-                        .clicked()
-                        {
-                            let _ = sleep_now();
-                        }
-                    });
-                });
-            }
-
-            // Feature 2: Active Agent Lease Banner
-            if let Some(lease_until) = s.agent_lease_until {
-                if Instant::now() < lease_until {
-                    let rem = lease_until.duration_since(Instant::now()).as_secs();
-                    ui.add_space(4.0);
-                    let lease_frame = egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(30, 64, 175))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(12, 4));
-                    lease_frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            draw_icon_inline(ui, 14.0, egui::Color32::WHITE, UiIcon::Lock);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "ACTIVE AGENT LEASE: \"{}\" ({}s remaining)",
-                                    s.agent_lease_reason, rem
-                                ))
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                            );
-                            if ui.button("Release Lease").clicked() {
-                                s.agent_lease_until = None;
-                                s.agent_lease_reason.clear();
-                                s.set_toast("Agent Lease released.");
-                            }
-                        });
-                    });
-                }
-            }
-
-            // Toast notification banner
-            if let Some((msg, created)) = &s.toast_message.clone() {
-                if created.elapsed() < Duration::from_secs(5) {
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        draw_icon_inline(ui, 13.0, egui::Color32::LIGHT_BLUE, UiIcon::Info);
-                        ui.label(
-                            egui::RichText::new(msg).color(egui::Color32::LIGHT_BLUE).size(12.0),
-                        );
-                    });
-                }
-            }
-            ui.add_space(4.0);
-        });
-
-        // ====================================================================
-        // TAB 1: WATCHDOG & PRESETS VIEW
-        // ====================================================================
-        if s.active_tab == ActiveTab::Guard {
-            // LEFT PANEL: Conditions & Presets
-            egui::Panel::left("conditions_panel")
-                .default_size(440.0)
-                .min_size(380.0)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add_space(6.0);
-                        ui.heading("Conditions & Thresholds");
-                        ui.separator();
-
-                        // Phase 3.1 & 3.3: Power Modes & Battery Status
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                icon_card_title(ui, UiIcon::Bolt, egui::Color32::from_rgb(245, 158, 11), "Power Mode");
-                                if s.live_battery_status.has_battery {
-                                    let batt_pct = s.live_battery_status.percent.unwrap_or(100);
-                                    let batt_text = if s.live_battery_status.on_ac_power {
-                                        format!("AC ({}%)", batt_pct)
-                                    } else {
-                                        format!("Battery ({}%)", batt_pct)
-                                    };
-                                    let batt_color = if !s.live_battery_status.on_ac_power && batt_pct <= s.config.low_battery_percent_threshold {
-                                        egui::Color32::RED
-                                    } else if !s.live_battery_status.on_ac_power {
-                                        egui::Color32::YELLOW
-                                    } else {
-                                        egui::Color32::from_rgb(16, 185, 129)
-                                    };
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(egui::RichText::new(batt_text).color(batt_color).strong().size(11.0));
-                                        draw_icon_inline(ui, 13.0, batt_color, UiIcon::Battery);
-                                    });
-                                }
-                            });
-                            ui.label(egui::RichText::new("Active operational profile:").weak().size(11.0));
-                            ui.horizontal_wrapped(|ui| {
-                                let modes = [
-                                    (PowerMode::Balanced, "Balanced (3m)"),
-                                    (PowerMode::Work, "Work (10m)"),
-                                    (PowerMode::Night, "Night (1m)"),
-                                    (PowerMode::Away, "Away (30s)"),
-                                ];
-                                for (m, lbl) in modes {
-                                    let is_active = s.config.active_mode == m;
-                                    let btn = if is_active {
-                                        egui::Button::new(egui::RichText::new(lbl).strong().color(egui::Color32::WHITE))
-                                            .fill(egui::Color32::from_rgb(37, 99, 235))
-                                    } else {
-                                        egui::Button::new(lbl)
-                                    };
-                                    if ui.add(btn).clicked() {
-                                        m.apply_to_config(&mut s.config);
-                                        s.countdown_secs = s.config.idle_threshold_secs;
-                                        s.countdown_max = s.config.idle_threshold_secs;
-                                        s.config_dirty = true;
-                                        apply_monitor_timeout(s.config.monitor_timeout_mins);
-                                        s.set_toast(format!("Activated {} Power Mode.", m.name()));
-                                    }
-                                }
-                            });
-
-                            // Stay-Awake quick controls
-                            ui.add_space(2.0);
-                            let now_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                            if let Some(until) = s.config.stay_awake_until_epoch_secs {
-                                if now_epoch < until {
-                                    let rem_m = (until - now_epoch) / 60 + 1;
-                                    ui.horizontal(|ui| {
-                                        draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(245, 158, 11), UiIcon::Clock);
-                                        ui.label(egui::RichText::new(format!("Keep Awake Active ({}m left)", rem_m)).color(egui::Color32::from_rgb(245, 158, 11)).strong());
-                                        if ui.button("Cancel").clicked() {
-                                            s.config.stay_awake_until_epoch_secs = None;
-                                            s.config_dirty = true;
-                                            s.set_toast("Keep awake cancelled.");
-                                        }
-                                    });
-                                } else {
-                                    s.config.stay_awake_until_epoch_secs = None;
-                                }
-                            } else {
-                                ui.horizontal(|ui| {
-                                    draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(148, 163, 184), UiIcon::Clock);
-                                    ui.label(egui::RichText::new("Keep Awake:").weak());
-                                    if ui.button("+30m").clicked() {
-                                        s.config.stay_awake_until_epoch_secs = Some(now_epoch + 30 * 60);
-                                        s.config_dirty = true;
-                                        s.set_toast("Keep awake scheduled for 30 minutes.");
-                                    }
-                                    if ui.button("+1h").clicked() {
-                                        s.config.stay_awake_until_epoch_secs = Some(now_epoch + 60 * 60);
-                                        s.config_dirty = true;
-                                        s.set_toast("Keep awake scheduled for 1 hour.");
-                                    }
-                                    if ui.button("+2h").clicked() {
-                                        s.config.stay_awake_until_epoch_secs = Some(now_epoch + 120 * 60);
-                                        s.config_dirty = true;
-                                        s.set_toast("Keep awake scheduled for 2 hours.");
-                                    }
-                                });
-                            }
-                        });
-
-                        ui.add_space(4.0);
-
-                        // Quick Presets
-                        ui.group(|ui| {
-                            icon_card_title(ui, UiIcon::Clock, egui::Color32::from_rgb(56, 189, 248), "Quick Presets (Staged Power Strategy)");
-                            ui.label(egui::RichText::new("Turns monitor off first, then puts PC to deep sleep.").weak().size(11.0));
-                            ui.add_space(4.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                let presets: [(&str, u32, u32, &str); 10] = [
-                                    ("15s Test", 15, 1, "15s Test Mode"),
-                                    ("3m (Default)", 180, 2, "3m Default"),
-                                    ("5m", 300, 3, "5m Preset"),
-                                    ("10m", 600, 5, "10m Preset"),
-                                    ("15m", 900, 10, "15m Preset"),
-                                    ("30m", 1800, 15, "30m Preset"),
-                                    ("45m", 2700, 20, "45m Preset"),
-                                    ("1h", 3600, 30, "1 Hour Preset"),
-                                    ("2h", 7200, 45, "2 Hours Preset"),
-                                    ("3h", 10800, 60, "3 Hours Preset"),
-                                ];
-
-                                for (label, sleep_s, mon_m, desc) in presets {
-                                    let is_active = s.config.idle_threshold_secs == sleep_s;
-                                    let btn = if is_active {
-                                        egui::Button::new(egui::RichText::new(label).strong().color(egui::Color32::WHITE))
-                                            .fill(egui::Color32::from_rgb(34, 139, 34))
-                                    } else {
-                                        egui::Button::new(label)
-                                    };
-
-                                    if ui.add(btn).clicked() {
-                                        s.config.idle_threshold_secs = sleep_s;
-                                        s.config.monitor_timeout_mins = mon_m;
-                                        s.config.active_mode = PowerMode::Custom;
-                                        s.countdown_secs = sleep_s;
-                                        s.countdown_max = sleep_s;
-                                        s.config_dirty = true;
-                                        apply_monitor_timeout(mon_m);
-                                        s.set_toast(format!("Applied {}.", desc));
-                                    }
-                                }
-                            });
-                        });
-
-                        ui.add_space(4.0);
-
-                        // Condition 1: Human Input Idle
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond1_idle_enabled, "1. Human Input Idle").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let tag = if s.cond1_idle.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                    ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                });
-                            });
-                            ui.label(egui::RichText::new(format!("Mouse & Keyboard Idle: {} (>= {}s)", s.cond1_idle.value_text, s.config.idle_threshold_secs)).weak().size(11.0));
-                            ui.horizontal(|ui| {
-                                ui.label("Threshold:");
-                                if ui.add(egui::Slider::new(&mut s.config.idle_threshold_secs, 10..=1800).suffix("s")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                        });
-
-                        // Condition 2: Watched Agent CPU %
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond2_agent_cpu_enabled, "2. Watched Agent CPU %").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let tag = if s.cond2_agent_cpu.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                    ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                });
-                            });
-                            ui.label(egui::RichText::new(format!("Top Agent: {}", s.cond2_agent_cpu.value_text)).weak().size(11.0));
-                            ui.horizontal(|ui| {
-                                ui.label("Threshold:");
-                                if ui.add(egui::Slider::new(&mut s.config.agent_cpu_threshold, 0.5..=50.0).suffix("%")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.collapsing("Edit Process Keywords", |ui| {
-                                ui.label(egui::RichText::new("Comma-separated matching process names:").size(10.0));
-                                if ui.text_edit_multiline(&mut s.config.agent_keywords).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                        });
-
-                        // Condition 10: Watched GPU % (AI Models & Compute — Baseline-Relative + Power)
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond10_gpu_enabled, "3. Watched GPU % (AI Models)").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if s.cond10_gpu.probe_unavailable.is_some() {
-                                        ui.label(egui::RichText::new("PROBE UNAVAILABLE").color(egui::Color32::from_rgb(245, 158, 11)).strong().size(10.5));
-                                    } else {
-                                        let tag = if s.cond10_gpu.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                        ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                    }
-                                });
-                            });
-                            if let Some(reason) = &s.cond10_gpu.probe_unavailable {
-                                ui.horizontal(|ui| {
-                                    draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(245, 158, 11), UiIcon::Warning);
-                                    ui.label(egui::RichText::new(reason).color(egui::Color32::from_rgb(245, 158, 11)).size(10.5));
-                                });
-                            } else {
-                                let pwr_str = s.gpu_power_mw.map(|mw| format!(", {:.1}W", mw as f32 / 1000.0)).unwrap_or_default();
-                                ui.label(egui::RichText::new(format!(
-                                    "Live GPU: {:.1}%{} (Idle floor: {:.1}%, Effective cutoff: {:.1}%)",
-                                    s.live_gpu_pct, pwr_str, s.gpu_idle_floor_pct, s.gpu_effective_threshold_pct
-                                )).weak().size(11.0));
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Floor Threshold:");
-                                if ui.add(egui::Slider::new(&mut s.config.gpu_threshold_pct, 0.5..=90.0).suffix("%")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Baseline Margin:");
-                                if ui.add(egui::Slider::new(&mut s.config.gpu_baseline_margin_pct, 3.0..=40.0).suffix("%")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                        });
-
-                        // Condition 3: Active Download / IDM
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond3_download_enabled, "4. Active Download / IDM").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let tag = if s.cond3_download.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                    ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                });
-                            });
-                            ui.label(egui::RichText::new(format!("Top Downloader: {}", s.cond3_download.value_text)).weak().size(11.0));
-                            ui.horizontal(|ui| {
-                                ui.label("Threshold:");
-                                if ui.add(egui::Slider::new(&mut s.config.download_threshold_kbps, 50.0..=10000.0).suffix(" KB/s")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.collapsing("Edit Download Keywords", |ui| {
-                                if ui.text_edit_singleline(&mut s.config.download_keywords).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                        });
-
-                        // Condition 11: Microphone & Camera Active (Calls & Meetings)
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond11_mic_cam_enabled, "5. Mic & Cam (Meetings & Calls)").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let tag = if s.cond11_mic_cam.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                    ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                });
-                            });
-                            ui.label(egui::RichText::new(format!(
-                                "Status: {} | Audio signal: {} ({:.3})",
-                                s.cond11_mic_cam.value_text, s.mic_capture_signal_label, s.mic_capture_peak
-                            )).weak().size(11.0));
-                            ui.collapsing("Meeting vs Creative Apps (§5.4)", |ui| {
-                                ui.label(egui::RichText::new("Strict Meeting Apps (block even when muted):").size(10.0));
-                                if ui.text_edit_singleline(&mut s.config.mic_meeting_apps).changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.label(egui::RichText::new("Creative Apps (block only while audio active):").size(10.0));
-                                if ui.text_edit_singleline(&mut s.config.mic_creative_apps).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                        });
-
-                        // Condition 4: Whole-PC CPU %
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond4_pc_cpu_enabled, "6. Whole-PC CPU %").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let tag = if s.cond4_pc_cpu.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                    ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                });
-                            });
-                            ui.label(egui::RichText::new(format!("Live Global CPU (minus self): {}", s.cond4_pc_cpu.value_text)).weak().size(11.0));
-                            ui.horizontal(|ui| {
-                                ui.label("Threshold:");
-                                if ui.add(egui::Slider::new(&mut s.config.pc_cpu_threshold, 5.0..=90.0).suffix("%")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                        });
-
-                        // Condition 5: Attributed Disk I/O (§5.2)
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond5_pc_disk_enabled, "7. Whole-PC Disk I/O").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let tag = if s.cond5_pc_disk.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                    ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                });
-                            });
-                            ui.label(egui::RichText::new(format!(
-                                "Effective Disk: {:.0} KB/s (Top: {} {:.0} KB/s | Raw Physical SSD: {:.0} KB/s)",
-                                s.live_pc_disk_kbps, s.top_disk_proc, s.top_disk_kbps, s.raw_pc_disk_kbps
-                            )).weak().size(11.0));
-                            ui.horizontal(|ui| {
-                                ui.label("Threshold:");
-                                if ui.add(egui::Slider::new(&mut s.config.pc_disk_threshold_kbps, 500.0..=100000.0).suffix(" KB/s")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.collapsing("Edit Background Disk Noise List", |ui| {
-                                if ui.text_edit_multiline(&mut s.config.disk_noise_processes).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.collapsing("Debug: Physical Disk vs Process I/O (Top 5)", |ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Raw Physical SSD (IOCTL): {:.0} KB/s | Bounded Effective: {:.0} KB/s",
-                                        s.raw_pc_disk_kbps, s.live_pc_disk_kbps
-                                    ))
-                                    .size(11.0),
-                                );
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Per-process GetProcessIoCounters includes pipes/IPC/network, so browsers/IDEs are bounded by physical disk I/O:",
-                                    )
-                                    .weak()
-                                    .size(10.5),
-                                );
-                                for (pname, pkbps) in &s.top_io_debug {
-                                    ui.label(
-                                        egui::RichText::new(format!("• {}: {:.0} KB/s", pname, pkbps))
-                                            .size(11.0),
-                                    );
-                                }
-                            });
-                        });
-
-                        // Condition 6: Default-Route Network (§5.2)
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond6_pc_net_enabled, "8. Whole-PC Network").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let tag = if s.cond6_pc_net.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                    ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                });
-                            });
-                            ui.label(egui::RichText::new(format!(
-                                "Default-Route Net: {:.0} KB/s (Raw incl. virtual/WSL: {:.0} KB/s)",
-                                s.live_pc_net_kbps, s.raw_pc_net_kbps
-                            )).weak().size(11.0));
-                            ui.horizontal(|ui| {
-                                ui.label("Threshold:");
-                                if ui.add(egui::Slider::new(&mut s.config.pc_net_threshold_kbps, 20.0..=10000.0).suffix(" KB/s")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.collapsing("NIC Allowlist Override", |ui| {
-                                ui.label(egui::RichText::new("Optional comma-separated NIC names (empty = auto default-route):").size(10.0));
-                                if ui.text_edit_singleline(&mut s.config.nic_allowlist_override).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                        });
-
-                        // Condition 7: Signal-Conditioning Spike Filter (§2)
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond7_spike_filter_enabled, "9. Sustained Spike Filter").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    let tag = if s.cond7_spike_filter.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                    ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                });
-                            });
-                            ui.label(egui::RichText::new(format!("State: {}", s.cond7_spike_filter.value_text)).weak().size(11.0));
-                            ui.horizontal(|ui| {
-                                ui.label("Window:");
-                                if ui.add(egui::Slider::new(&mut s.config.spike_filter_secs, 3..=60).suffix("s")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Busy K:");
-                                if ui.add(egui::DragValue::new(&mut s.config.filter_busy_count).range(2..=30)).changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.label("Quiet Q:");
-                                if ui.add(egui::DragValue::new(&mut s.config.filter_quiet_count).range(1..=10)).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                        });
-
-                        // Condition 8: Monitor Timeout & Audio Protection (§5.8)
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("10. Monitor Timeout").strong());
-                                if ui.button("Apply to Windows").clicked() {
-                                    apply_monitor_timeout(s.config.monitor_timeout_mins);
-                                    let mins = s.config.monitor_timeout_mins;
-                                    s.set_toast(format!("Applied {}m monitor timeout to Windows Power Scheme.", mins));
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Turn Off Display After:");
-                                if ui.add(egui::Slider::new(&mut s.config.monitor_timeout_mins, 1..=30).suffix(" min")).changed() {
-                                    s.config_dirty = true;
-                                    apply_monitor_timeout(s.config.monitor_timeout_mins);
-                                }
-                            });
-                            if ui.checkbox(&mut s.config.protect_monitor_audio, "Keep display on when playing through monitor/HDMI speakers").changed() {
-                                s.config_dirty = true;
-                            }
-                        });
-
-                        // Condition 9: Power Requests & Ownership (§5.7)
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui.checkbox(&mut s.config.cond9_power_requests_enabled, "11. Power Requests").changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if s.cond9_power_requests.probe_unavailable.is_some() {
-                                        ui.label(egui::RichText::new("PROBE UNAVAILABLE").color(egui::Color32::from_rgb(245, 158, 11)).strong().size(10.5));
-                                    } else {
-                                        let tag = if s.cond9_power_requests.is_passing { ("PASS (Quiet)", egui::Color32::from_rgb(34, 139, 34)) } else { ("BLOCKING SLEEP", egui::Color32::RED) };
-                                        ui.label(egui::RichText::new(tag.0).color(tag.1).strong().size(11.0));
-                                    }
-                                });
-                            });
-                            if let Some(reason) = &s.cond9_power_requests.probe_unavailable {
-                                ui.horizontal(|ui| {
-                                    draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(245, 158, 11), UiIcon::Warning);
-                                    ui.label(egui::RichText::new(format!("{} — Run once elevated to inspect driver/app locks", reason)).color(egui::Color32::from_rgb(245, 158, 11)).size(10.5));
-                                });
-                            }
-                            if ui.checkbox(&mut s.config.respect_display_requests, "Respect DISPLAY Requests (Video Playback)").changed() {
-                                s.config_dirty = true;
-                            }
-                            if let Some(supp) = &s.suppressed_browser_request {
-                                ui.label(egui::RichText::new(format!("Suppressed stale silent browser lock: {}", supp)).color(egui::Color32::from_rgb(56, 189, 248)).size(10.5));
-                            }
-                            let mut ignore_owner: Option<String> = None;
-                            for owner in &s.active_power_owners {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(format!("[{}] {}", owner.category, owner.name)).weak().size(10.5));
-                                    if ui.small_button("Ignore").clicked() {
-                                        ignore_owner = Some(owner.name.clone());
-                                    }
-                                });
-                            }
-                            if let Some(target) = ignore_owner {
-                                s.apply_ignore_item("power_owner", &target);
-                            }
-                            ui.collapsing("Ignored Power Request Owners", |ui| {
-                                if ui.text_edit_singleline(&mut s.config.ignored_power_owners).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            if ui.button("Override Audio/Browser Locks").clicked() {
-                                match override_audio_browser_power_requests() {
-                                    Ok(count) => s.set_toast(format!(
-                                        "Registered {} powercfg audio/browser overrides.",
-                                        count
-                                    )),
-                                    Err(err) => s.set_toast(err),
-                                }
-                            }
-                        });
-
-                        ui.collapsing("Passive Media, Zombie Leases & Wake", |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("Media Prompt Delay:");
-                                if ui.add(egui::Slider::new(&mut s.config.media_prompt_after_secs, 30..=1800).suffix("s")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Media Pause Grace:");
-                                if ui.add(egui::Slider::new(&mut s.config.media_pause_grace_secs, 10..=300).suffix("s")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Zombie Lease Alert:");
-                                if ui.add(egui::Slider::new(&mut s.config.lease_idle_mins, 5..=60).suffix(" min")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            if ui.checkbox(&mut s.config.lease_auto_expire_enabled, "Auto-expire hung PID leases after idle limit").changed() {
-                                s.config_dirty = true;
-                            }
-                            if s.config.lease_auto_expire_enabled {
-                                ui.horizontal(|ui| {
-                                    ui.label("Auto-expire Limit:");
-                                    if ui.add(egui::Slider::new(&mut s.config.lease_auto_expire_mins, 10..=120).suffix(" min")).changed() {
-                                        s.config_dirty = true;
-                                    }
-                                });
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Unattended Wake Sleep:");
-                                if ui.add(egui::Slider::new(&mut s.config.unattended_wake_secs, 30..=300).suffix("s")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                        });
-
-                        ui.add_space(6.0);
-                        ui.separator();
-
-                        // Phase 3.1: Quiet Hours & Schedules
-                        ui.collapsing("Quiet Hours & Night Schedule", |ui| {
-                            if ui.checkbox(&mut s.config.quiet_hours_enabled, "Enable Quiet Hours (Aggressive sleep during night)").changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Start Time:");
-                                if ui.text_edit_singleline(&mut s.config.quiet_hours_start).changed() {
-                                    s.config_dirty = true;
-                                }
-                                ui.label("End Time:");
-                                if ui.text_edit_singleline(&mut s.config.quiet_hours_end).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Night Mode:");
-                                ui.selectable_value(&mut s.config.quiet_hours_mode, PowerMode::Night, "Night (60s)");
-                                ui.selectable_value(&mut s.config.quiet_hours_mode, PowerMode::Away, "Away (30s)");
-                            });
-                            if ui.checkbox(&mut s.config.sleep_after_lease, "Sleep immediately after active agent lease ends").changed() {
-                                s.config_dirty = true;
-                            }
-                        });
-
-                        // Phase 3.3: Laptop & Battery Profile
-                        ui.collapsing("Laptop & Battery Profile", |ui| {
-                            if ui.checkbox(&mut s.config.battery_profile_enabled, "Enable DC Battery Profile (Applies automatically on battery)").changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Battery Idle Threshold:");
-                                if ui.add(egui::Slider::new(&mut s.config.battery_idle_threshold_secs, 10..=600).suffix("s")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Battery Agent CPU limit:");
-                                if ui.add(egui::Slider::new(&mut s.config.battery_agent_cpu_threshold, 0.5..=5.0).suffix("%")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            if ui.checkbox(&mut s.config.low_battery_auto_sleep_enabled, "Emergency Sleep on Low Battery").changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.horizontal(|ui| {
-                                ui.label("Low Battery Cutoff:");
-                                if ui.add(egui::Slider::new(&mut s.config.low_battery_percent_threshold, 5..=30).suffix("%")).changed() {
-                                    s.config_dirty = true;
-                                }
-                            });
-                            if s.live_battery_status.has_battery {
-                                ui.label(egui::RichText::new(format!(
-                                    "Detected Battery: {}% ({})",
-                                    s.live_battery_status.percent.unwrap_or(0),
-                                    if s.live_battery_status.on_ac_power { "Plugged In / AC" } else { "Running on Battery" }
-                                )).weak().size(11.0));
-                            } else {
-                                ui.label(egui::RichText::new("Desktop detected: No battery power supply found.").weak().size(11.0));
-                            }
-                        });
-
-                        // Phase 3.2: Scheduled Wake Timers
-                        ui.collapsing("Scheduled Wake Timers", |ui| {
-                            ui.label(egui::RichText::new("Wake machine from sleep at specified times (e.g. for nightly backup or CI jobs), then let Watchdog put it back to sleep once idle.").weak().size(11.0));
-                            let mut to_remove = Vec::new();
-                            for timer in &s.config.wake_timers {
-                                ui.horizontal(|ui| {
-                                    draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(96, 165, 250), UiIcon::Clock);
-                                    ui.label(egui::RichText::new(&timer.time_str).strong());
-                                    ui.label(&timer.label);
-                                    if icon_button(ui, UiIcon::Trash, egui::Color32::from_rgb(248, 113, 113), "Remove", None).clicked() {
-                                        to_remove.push(timer.id.clone());
-                                    }
-                                });
-                            }
-                            for id in to_remove {
-                                remove_os_wake(&id);
-                                s.config.wake_timers.retain(|t| t.id != id);
-                                s.config_dirty = true;
-                                s.set_toast("Wake timer removed.");
-                            }
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("+ Add 02:00 AM (Nightly Backup Wake)").clicked() {
-                                    let id = format!("{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
-                                    let timer = WakeTimer {
-                                        id: id.clone(),
-                                        time_str: "02:00".to_string(),
-                                        label: "Nightly Backup Wake".to_string(),
-                                        enabled: true,
-                                    };
-                                    schedule_os_wake(&timer);
-                                    s.config.wake_timers.push(timer);
-                                    s.config_dirty = true;
-                                    s.set_toast("Scheduled 02:00 AM Wake.");
-                                }
-                                if ui.button("+ Add 06:00 AM (Early Standby Wake)").clicked() {
-                                    let id = format!("{}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
-                                    let timer = WakeTimer {
-                                        id: id.clone(),
-                                        time_str: "06:00".to_string(),
-                                        label: "Early Standby Wake".to_string(),
-                                        enabled: true,
-                                    };
-                                    schedule_os_wake(&timer);
-                                    s.config.wake_timers.push(timer);
-                                    s.config_dirty = true;
-                                    s.set_toast("Scheduled 06:00 AM Wake.");
-                                }
-                            });
-                        });
-
-                        ui.add_space(6.0);
-                        ui.separator();
-
-                        // Windows Startup Task
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut s.config.run_at_startup, "Run at Windows Startup (Task Scheduler)").changed() {
-                                s.config_dirty = true;
-                                set_startup_task(s.config.run_at_startup);
-                                if s.config.run_at_startup {
-                                    s.set_toast("Scheduled Task registered to launch on logon.");
-                                } else {
-                                    s.set_toast("Scheduled Task removed.");
-                                }
-                            }
-                        });
-
-                        ui.add_space(8.0);
-                    });
-                });
-
-            // CENTRAL PANEL: Real-Time Graphs & Blocker Inspector
-            egui::CentralPanel::default_margins().show(ui, |ui| {
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.heading("Real-Time Graphs (120s Rolling History)");
-                    ui.label(
-                        egui::RichText::new("— 1 Hz live sampling").color(egui::Color32::GRAY),
-                    );
-                });
-                ui.separator();
-
-                let reserved_h = if s.structured_blockers.is_empty() {
-                    85.0
-                } else {
-                    165.0
-                };
-                let available_h = (ui.available_height() - reserved_h).max(200.0);
-                let chart_h = (available_h / 5.0).clamp(50.0, 105.0);
-
-                // Chart 1: Agent CPU %
-                ui.label(
-                    egui::RichText::new(format!(
-                        "1. Agent CPU % (Live: {:.1}%)",
-                        s.live_agent_cpu_pct
-                    ))
-                    .strong()
-                    .size(11.0),
-                );
-                let agent_pts: PlotPoints = s
-                    .history_agent_cpu
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| [i as f64, v as f64])
-                    .collect::<Vec<[f64; 2]>>()
-                    .into();
-                Plot::new("chart_agent_cpu")
-                    .height(chart_h)
-                    .allow_drag(false)
-                    .allow_zoom(false)
-                    .allow_scroll(false)
-                    .include_y(0.0)
-                    .include_y(s.config.agent_cpu_threshold * 1.5)
-                    .show(ui, |plot_ui| {
-                        plot_ui.line(
-                            Line::new("Agent CPU", agent_pts)
-                                .color(egui::Color32::from_rgb(0, 191, 255)),
-                        );
-                        plot_ui.hline(
-                            HLine::new("Threshold", s.config.agent_cpu_threshold as f64)
-                                .color(egui::Color32::RED)
-                                .style(LineStyle::dashed_loose()),
-                        );
-                    });
-
-                // Chart 2: GPU %
-                ui.label(
-                    egui::RichText::new(format!("2. GPU % (Live: {:.1}%)", s.live_gpu_pct))
-                        .strong()
-                        .size(11.0),
-                );
-                let gpu_pts: PlotPoints = s
-                    .history_gpu
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| [i as f64, v as f64])
-                    .collect::<Vec<[f64; 2]>>()
-                    .into();
-                Plot::new("chart_gpu")
-                    .height(chart_h)
-                    .allow_drag(false)
-                    .allow_zoom(false)
-                    .allow_scroll(false)
-                    .include_y(0.0)
-                    .include_y(s.config.gpu_threshold_pct * 1.5)
-                    .show(ui, |plot_ui| {
-                        plot_ui.line(
-                            Line::new("GPU Compute", gpu_pts)
-                                .color(egui::Color32::from_rgb(16, 185, 129)),
-                        );
-                        plot_ui.hline(
-                            HLine::new("Threshold", s.config.gpu_threshold_pct as f64)
-                                .color(egui::Color32::RED)
-                                .style(LineStyle::dashed_loose()),
-                        );
-                    });
-
-                // Chart 3: Whole-PC CPU %
-                ui.label(
-                    egui::RichText::new(format!(
-                        "3. Whole-PC CPU % (Live: {:.1}%)",
-                        s.live_pc_cpu_pct
-                    ))
-                    .strong()
-                    .size(11.0),
-                );
-                let pc_cpu_pts: PlotPoints = s
-                    .history_pc_cpu
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| [i as f64, v as f64])
-                    .collect::<Vec<[f64; 2]>>()
-                    .into();
-                Plot::new("chart_pc_cpu")
-                    .height(chart_h)
-                    .allow_drag(false)
-                    .allow_zoom(false)
-                    .allow_scroll(false)
-                    .include_y(0.0)
-                    .include_y(s.config.pc_cpu_threshold * 1.3)
-                    .show(ui, |plot_ui| {
-                        plot_ui.line(
-                            Line::new("PC CPU", pc_cpu_pts)
-                                .color(egui::Color32::from_rgb(147, 112, 219)),
-                        );
-                        plot_ui.hline(
-                            HLine::new("Threshold", s.config.pc_cpu_threshold as f64)
-                                .color(egui::Color32::RED)
-                                .style(LineStyle::dashed_loose()),
-                        );
-                    });
-
-                // Chart 4: Disk I/O
-                ui.label(
-                    egui::RichText::new(format!(
-                        "4. Total Disk I/O (Live: {:.0} KB/s)",
-                        s.live_pc_disk_kbps
-                    ))
-                    .strong()
-                    .size(11.0),
-                );
-                let disk_pts: PlotPoints = s
-                    .history_pc_disk
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| [i as f64, v as f64])
-                    .collect::<Vec<[f64; 2]>>()
-                    .into();
-                Plot::new("chart_disk")
-                    .height(chart_h)
-                    .allow_drag(false)
-                    .allow_zoom(false)
-                    .allow_scroll(false)
-                    .include_y(0.0)
-                    .include_y(s.config.pc_disk_threshold_kbps * 1.3)
-                    .show(ui, |plot_ui| {
-                        plot_ui.line(
-                            Line::new("Disk KB/s", disk_pts)
-                                .color(egui::Color32::from_rgb(255, 165, 0)),
-                        );
-                        plot_ui.hline(
-                            HLine::new("Threshold", s.config.pc_disk_threshold_kbps as f64)
-                                .color(egui::Color32::RED)
-                                .style(LineStyle::dashed_loose()),
-                        );
-                    });
-
-                // Chart 5: Network I/O
-                ui.label(
-                    egui::RichText::new(format!(
-                        "5. Total Network I/O (Live: {:.0} KB/s)",
-                        s.live_pc_net_kbps
-                    ))
-                    .strong()
-                    .size(11.0),
-                );
-                let net_pts: PlotPoints = s
-                    .history_pc_net
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &v)| [i as f64, v as f64])
-                    .collect::<Vec<[f64; 2]>>()
-                    .into();
-                Plot::new("chart_net")
-                    .height(chart_h)
-                    .allow_drag(false)
-                    .allow_zoom(false)
-                    .allow_scroll(false)
-                    .include_y(0.0)
-                    .include_y(s.config.pc_net_threshold_kbps * 1.3)
-                    .show(ui, |plot_ui| {
-                        plot_ui.line(
-                            Line::new("Net KB/s", net_pts)
-                                .color(egui::Color32::from_rgb(50, 205, 50)),
-                        );
-                        plot_ui.hline(
-                            HLine::new("Threshold", s.config.pc_net_threshold_kbps as f64)
-                                .color(egui::Color32::RED)
-                                .style(LineStyle::dashed_loose()),
-                        );
-                    });
-
-                ui.add_space(6.0);
-
-                // Adaptive Baseline Suggestion Banner (§8)
-                if let Some(sug) = s.suggested_thresholds {
-                    let needs_bump = sug.pc_cpu_pct > s.config.pc_cpu_threshold
-                        || sug.disk_kbps > s.config.pc_disk_threshold_kbps
-                        || sug.net_kbps > s.config.pc_net_threshold_kbps;
-                    if needs_bump {
-                        egui::Frame::new()
-                            .fill(egui::Color32::from_rgb(23, 37, 84))
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    draw_icon_inline(ui, 14.0, egui::Color32::from_rgb(147, 197, 253), UiIcon::Info);
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Suggested idle floors from quiet periods: CPU {:.0}%, Disk {:.0} KB/s, Net {:.0} KB/s",
-                                            sug.pc_cpu_pct, sug.disk_kbps, sug.net_kbps
-                                        ))
-                                        .color(egui::Color32::from_rgb(191, 219, 254))
-                                        .size(11.5),
-                                    );
-                                    if ui.small_button("Apply Suggestions").clicked() {
-                                        s.config.pc_cpu_threshold = s.config.pc_cpu_threshold.max(sug.pc_cpu_pct);
-                                        s.config.pc_disk_threshold_kbps =
-                                            s.config.pc_disk_threshold_kbps.max(sug.disk_kbps);
-                                        s.config.pc_net_threshold_kbps =
-                                            s.config.pc_net_threshold_kbps.max(sug.net_kbps);
-                                        s.config_dirty = true;
-                                        s.set_toast("Applied adaptive idle baseline thresholds.");
-                                    }
-                                });
-                            });
-                        ui.add_space(4.0);
-                    }
-                }
-
-                // Blocker Banner & Structured Blocker Transparency Table (§6)
-                let banner_fill = match s.operational_mode {
-                    OperationalMode::GuardOff => egui::Color32::from_rgb(60, 60, 60),
-                    OperationalMode::BestPerformance => egui::Color32::from_rgb(146, 64, 14),
-                    OperationalMode::SmartGuard => {
-                        if s.all_conditions_pass {
-                            egui::Color32::from_rgb(20, 100, 20)
-                        } else {
-                            egui::Color32::from_rgb(139, 26, 26)
-                        }
-                    }
-                };
-
-                let banner_frame = egui::Frame::new()
-                    .fill(banner_fill)
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::symmetric(14, 8));
-
-                banner_frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(&s.blocker_banner_text)
-                                .color(egui::Color32::WHITE)
-                                .strong(),
-                        );
-                    });
-                });
-
-                if !s.structured_blockers.is_empty() {
-                    ui.add_space(4.0);
-                    let mut pending_ignore: Option<(String, String)> = None;
-                    ui.group(|ui| {
-                        ui.label(egui::RichText::new("Active Blockers — What / Who / Value / Since").strong().size(11.5));
-                        egui::Grid::new("active_blockers_grid")
-                            .striped(true)
-                            .min_col_width(70.0)
-                            .show(ui, |ui| {
-                                for b in s.structured_blockers.iter().take(5) {
-                                    ui.label(egui::RichText::new(format!("#{} {}", b.condition, b.name)).strong().size(11.0));
-                                    ui.label(egui::RichText::new(&b.who).color(egui::Color32::from_rgb(251, 191, 36)).size(11.0));
-                                    ui.label(egui::RichText::new(&b.value).weak().size(11.0));
-                                    ui.label(egui::RichText::new(format!("{}s", b.since_secs)).weak().size(11.0));
-                                    if let Some(target) = &b.ignore_target {
-                                        let kind = b.ignore_kind.as_deref().unwrap_or("process");
-                                        if ui.small_button("+ Ignore").clicked() {
-                                            pending_ignore = Some((kind.to_string(), target.clone()));
-                                        }
-                                    } else {
-                                        ui.label("");
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                    if let Some((kind, target)) = pending_ignore {
-                        s.apply_ignore_item(&kind, &target);
-                    }
-                }
-            });
-        }
-        // ====================================================================
-        // TAB 2: BLOCK HISTORY ("WHAT KEPT MY PC AWAKE") VIEW
-        // ====================================================================
-        else if s.active_tab == ActiveTab::History {
-            egui::CentralPanel::default_margins().show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    icon_heading(
-                        ui,
-                        UiIcon::History,
-                        egui::Color32::from_rgb(245, 158, 11),
-                        "What Kept My PC Awake (Block History)",
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(
-                            ui,
-                            UiIcon::Trash,
-                            egui::Color32::from_rgb(248, 113, 113),
-                            "Clear History",
-                            None,
-                        )
-                        .clicked()
-                        {
-                            s.clear_block_history();
-                            s.set_toast("Block reason history cleared.");
-                        }
-                        if icon_button(
-                            ui,
-                            UiIcon::Copy,
-                            egui::Color32::from_rgb(147, 197, 253),
-                            "Copy CSV",
-                            None,
-                        )
-                        .clicked()
-                        {
-                            let csv = export_block_history_csv(&s.block_history);
-                            copy_text_reliable(ui.ctx(), &csv);
-                            s.set_toast("History CSV copied to clipboard.");
-                        }
-                        if icon_button(
-                            ui,
-                            UiIcon::Copy,
-                            egui::Color32::from_rgb(147, 197, 253),
-                            "Copy JSON",
-                            None,
-                        )
-                        .clicked()
-                        {
-                            let json = export_block_history_json(&s.block_history);
-                            copy_text_reliable(ui.ctx(), &json);
-                            s.set_toast("History JSON copied to clipboard.");
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-                let now_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-
-                // 1. Metric Summary Cards (3 even-width cards)
-                let top_blockers = calculate_top_blockers(&s.block_history);
-                let total_blocked_secs: u64 = s.block_history.iter().map(|r| r.duration_secs).sum();
-                let last_night = calculate_last_night_summary(&s.block_history, now_epoch);
-
-                ui.columns(3, |cols| {
-                    app_card_frame(&cols[0]).show(&mut cols[0], |ui| {
-                        ui.horizontal(|ui| {
-                            draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(245, 158, 11), UiIcon::Clock);
-                            ui.label(egui::RichText::new("Total Blocked Time").weak().size(12.0));
-                        });
-                        ui.add_space(2.0);
-                        ui.label(egui::RichText::new(format_human_duration(total_blocked_secs)).strong().size(18.0).color(egui::Color32::from_rgb(245, 158, 11)));
-                    });
-
-                    app_card_frame(&cols[1]).show(&mut cols[1], |ui| {
-                        ui.horizontal(|ui| {
-                            draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(239, 68, 68), UiIcon::Warning);
-                            ui.label(egui::RichText::new("Top Blocker").weak().size(12.0));
-                        });
-                        ui.add_space(2.0);
-                        let top_name = top_blockers.first().map(|t| t.name.as_str()).unwrap_or("None");
-                        let top_time = top_blockers.first().map(|t| format_human_duration(t.total_secs)).unwrap_or_default();
-                        let top_txt = if top_time.is_empty() {
-                            top_name.to_string()
-                        } else {
-                            format!("{} ({})", top_name, top_time)
-                        };
-                        ui.label(egui::RichText::new(top_txt).strong().size(14.0).color(egui::Color32::from_rgb(248, 113, 113)));
-                    });
-
-                    app_card_frame(&cols[2]).show(&mut cols[2], |ui| {
-                        ui.horizontal(|ui| {
-                            draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(147, 197, 253), UiIcon::Moon);
-                            ui.label(egui::RichText::new("Last Night (Past 12h)").weak().size(12.0));
-                        });
-                        ui.add_space(2.0);
-                        let top = last_night.top_blocker.unwrap_or_else(|| "All Quiet".to_string());
-                        ui.label(egui::RichText::new(format!("Blocked: {} | Top: {}", format_human_duration(last_night.total_blocked_secs), top)).strong().size(13.0).color(egui::Color32::from_rgb(147, 197, 253)));
-                    });
-                });
-
-                ui.add_space(8.0);
-
-                // Config Controls Row
-                ui.horizontal_wrapped(|ui| {
-                    if ui.checkbox(&mut s.config.block_history_enabled, egui::RichText::new("Record Block History").strong()).changed() {
-                        s.config_dirty = true;
-                    }
-                    ui.separator();
-                    ui.label("Retention (Days):");
-                    if ui.add(egui::DragValue::new(&mut s.config.block_history_retention_days).range(1..=90)).changed() {
-                        s.config_dirty = true;
-                    }
-                    let storage_path = get_block_history_path();
-                    ui.separator();
-                    ui.label(egui::RichText::new(format!("File: {}", storage_path.display())).weak().size(11.0));
-                });
-
-                ui.add_space(8.0);
-
-                // Top Blockers Table
-                if !top_blockers.is_empty() {
-                    ui.label(egui::RichText::new("Top Blockers by Cumulative Hold Time:").strong());
-                    egui::Grid::new("top_blockers_grid").striped(true).min_col_width(120.0).show(ui, |ui| {
-                        ui.label(egui::RichText::new("Block Reason").strong());
-                        ui.label(egui::RichText::new("Cumulative Duration").strong());
-                        ui.label(egui::RichText::new("Occurrences").strong());
-                        ui.label(egui::RichText::new("% of Total").strong());
-                        ui.end_row();
-
-                        for b in top_blockers.iter().take(5) {
-                            ui.label(&b.name);
-                            ui.label(format_human_duration(b.total_secs));
-                            ui.label(b.count.to_string());
-                            let pct = if total_blocked_secs > 0 {
-                                (b.total_secs as f64 / total_blocked_secs as f64) * 100.0
-                            } else {
-                                0.0
-                            };
-                            ui.label(format!("{:.1}%", pct));
-                            ui.end_row();
-                        }
-                    });
-                    ui.add_space(10.0);
-                }
-
-                // Timeline Log
-                ui.label(egui::RichText::new("Event Timeline (Recent Block Intervals):").strong());
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if s.block_history.is_empty() {
-                        ui.add_space(20.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new("No block events recorded yet. When a process, download, or sensor blocks automatic sleep, it will appear here.").weak());
-                        });
-                    } else {
-                        egui::Grid::new("block_history_timeline_grid").striped(true).min_col_width(100.0).show(ui, |ui| {
-                            ui.label(egui::RichText::new("Time").strong());
-                            ui.label(egui::RichText::new("Duration").strong());
-                            ui.label(egui::RichText::new("Primary Blocker").strong());
-                            ui.label(egui::RichText::new("Other Blockers").strong());
-                            ui.end_row();
-
-                            for r in s.block_history.iter().rev() {
-                                ui.label(format_epoch_local(r.start_epoch_secs));
-                                ui.label(format_human_duration(r.duration_secs));
-                                ui.label(egui::RichText::new(&r.primary_blocker).color(egui::Color32::from_rgb(245, 158, 11)));
-                                let others = if r.all_blockers.len() > 1 {
-                                    r.all_blockers[1..].join(", ")
-                                } else {
-                                    "-".to_string()
-                                };
-                                ui.label(others);
-                                ui.end_row();
-                            }
-                        });
-                    }
-                });
-            });
-        }
-        // ====================================================================
-        // TAB 3: ENERGY & COST SAVINGS DASHBOARD VIEW
-        // ====================================================================
-        else if s.active_tab == ActiveTab::Energy {
-            egui::CentralPanel::default_margins().show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    icon_heading(
-                        ui,
-                        UiIcon::Coin,
-                        egui::Color32::from_rgb(56, 189, 248),
-                        "Energy & Cost Savings Dashboard",
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(
-                            ui,
-                            UiIcon::Bolt,
-                            egui::Color32::WHITE,
-                            "Watt Calculator & AI Estimator",
-                            Some(egui::Color32::from_rgb(37, 99, 235)),
-                        )
-                        .clicked()
-                        {
-                            s.show_watt_calc_modal = true;
-                        }
-                    });
-                });
-                ui.label(egui::RichText::new("Track electricity and money saved when Agent Power Guard puts your monitor and workstation into deep standby.").weak().size(12.0));
-                ui.separator();
-
-                let now_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                let filtered_records: Vec<EnergyRecord> = s.energy_history.iter().filter(|r| {
-                    match s.energy_filter {
-                        EnergyFilter::All => true,
-                        EnergyFilter::Today => now_epoch.saturating_sub(r.timestamp) <= 86400,
-                        EnergyFilter::Last7Days => now_epoch.saturating_sub(r.timestamp) <= 7 * 86400,
-                        EnergyFilter::ThisMonth => now_epoch.saturating_sub(r.timestamp) <= 30 * 86400,
-                        EnergyFilter::ThisYear => now_epoch.saturating_sub(r.timestamp) <= 365 * 86400,
-                    }
-                }).cloned().collect();
-
-                let clean_zero = |v: f64| -> f64 {
-                    if v <= 0.0 || v.abs() < 0.0005 { 0.0 } else { v }
-                };
-                let total_kwh = clean_zero(filtered_records.iter().map(|r| r.kwh_saved).sum());
-                let total_cost = clean_zero(filtered_records.iter().map(|r| r.cost_saved).sum());
-                let total_secs: u64 = filtered_records.iter().map(|r| r.duration_secs).sum();
-                let co2_factor = get_carbon_factor_kg(&s.config);
-                let total_co2_kg = clean_zero(total_kwh * co2_factor);
-
-                // 1. Metric Summary Cards (4 even columns)
-                let cur = s.config.currency_symbol.clone();
-                ui.columns(4, |cols| {
-                    let stat_card = |ui: &mut egui::Ui, title: &str, val: String, color: egui::Color32| {
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.label(egui::RichText::new(title).size(11.5).weak());
-                            ui.add_space(2.0);
-                            ui.label(egui::RichText::new(val).size(20.0).strong().color(color));
-                        });
-                    };
-                    stat_card(&mut cols[0], "Money Saved", format!("{}{:.2}", cur, total_cost), egui::Color32::from_rgb(16, 185, 129));
-                    stat_card(&mut cols[1], "Electricity Saved", format!("{:.1} kWh", total_kwh), egui::Color32::from_rgb(59, 130, 246));
-                    stat_card(&mut cols[2], "Standby Hours", format!("{:.1} hrs", total_secs as f64 / 3600.0), egui::Color32::from_rgb(245, 158, 11));
-                    stat_card(&mut cols[3], "CO₂ Avoided", format!("{:.1} kg", total_co2_kg), egui::Color32::from_rgb(168, 85, 247));
-                });
-
-                ui.add_space(6.0);
-
-                // Daily Power Projection Strip
-                let proj = compute_power_projection(
-                    s.config.active_watts,
-                    s.config.monitor_watts,
-                    s.config.sleep_watts,
-                    s.config.electricity_rate_kwh,
-                    co2_factor,
-                    s.watt_calc.daily_active_hours,
-                    s.watt_calc.daily_idle_sleep_hours,
-                );
-                let cur_proj = s.config.currency_symbol.clone();
-                app_subcard_frame(ui).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        draw_icon_inline(ui, 14.0, egui::Color32::from_rgb(52, 211, 153), UiIcon::Bolt);
-                        ui.label(egui::RichText::new(format!(
-                            "Power Profile: Active {:.0}W  |  Display Off {:.0}W  |  Sleep {:.1}W",
-                            proj.active_watts, proj.display_off_watts, proj.sleep_watts
-                        )).strong().size(12.0));
-                        ui.separator();
-                        ui.label(egui::RichText::new(format!(
-                            "Daily Cost ({:.0}h active / {:.0}h sleep): {}{:.2}/day ({:.2} kWh)",
-                            s.watt_calc.daily_active_hours,
-                            s.watt_calc.daily_idle_sleep_hours,
-                            cur_proj,
-                            proj.daily_guard_cost,
-                            proj.daily_with_guard_kwh
-                        )).size(12.0));
-                        ui.separator();
-                        ui.label(egui::RichText::new(format!(
-                            "Est. Savings: {}{:.2}/day · {}{:.1}/mo · {}{:.0}/yr ({:.0} kWh, {:.0} kg CO₂/yr)",
-                            cur_proj,
-                            proj.daily_saved_cost,
-                            cur_proj,
-                            proj.monthly_saved_cost,
-                            cur_proj,
-                            proj.yearly_saved_cost,
-                            proj.yearly_saved_kwh,
-                            proj.yearly_co2_kg
-                        )).strong().color(egui::Color32::from_rgb(52, 211, 153)).size(12.0));
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                // 2. Settings Card (Power Draw, Tariff, 26+ Currencies & Custom Symbol, Carbon Region)
-                app_card_frame(ui).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.checkbox(&mut s.config.record_energy_data, egui::RichText::new("Record Energy Data").strong()).changed() {
-                            s.config_dirty = true;
-                        }
-                        ui.separator();
-                        ui.label("Active Power:");
-                        if ui.add(egui::DragValue::new(&mut s.config.active_watts).suffix(" W").range(10.0..=2000.0)).changed() {
-                            s.config_dirty = true;
-                        }
-                        ui.label("Monitor Power:");
-                        if ui.add(egui::DragValue::new(&mut s.config.monitor_watts).suffix(" W").range(0.0..=500.0)).changed() {
-                            s.config_dirty = true;
-                        }
-                        ui.label("Sleep Power:");
-                        if ui.add(egui::DragValue::new(&mut s.config.sleep_watts).suffix(" W").range(0.5..=100.0).speed(0.5)).changed() {
-                            s.config_dirty = true;
-                        }
-                        ui.label("Electricity Rate:");
-                        let cur_str = s.config.currency_symbol.clone();
-                        if ui.add(egui::DragValue::new(&mut s.config.electricity_rate_kwh).prefix(&cur_str).suffix("/kWh").range(0.01..=50000.0).speed(0.1)).changed() {
-                            s.config_dirty = true;
-                        }
-                    });
-
-                    ui.add_space(4.0);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Currency:");
-                        let selected_label = MAJOR_CURRENCIES
-                            .iter()
-                            .find(|c| c.symbol == s.config.currency_symbol)
-                            .map(|c| c.label.to_string())
-                            .unwrap_or_else(|| format!("Custom ({})", s.config.currency_symbol));
-                        egui::ComboBox::from_id_salt("currency_combo")
-                            .selected_text(selected_label)
-                            .show_ui(ui, |ui| {
-                                for c in MAJOR_CURRENCIES {
-                                    if ui.selectable_label(s.config.currency_symbol == c.symbol, c.label).clicked() {
-                                        s.config.currency_symbol = c.symbol.to_string();
-                                        s.custom_currency_input = c.symbol.to_string();
-                                        s.config_dirty = true;
-                                    }
-                                }
-                            });
-                        for &sym in &["₹", "$", "€", "£", "¥", "C$", "A$"] {
-                            if ui.selectable_label(s.config.currency_symbol == sym, sym).clicked() {
-                                s.config.currency_symbol = sym.to_string();
-                                s.custom_currency_input = sym.to_string();
-                                s.config_dirty = true;
-                            }
-                        }
-                        ui.label("Custom:");
-                        ui.add(egui::TextEdit::singleline(&mut s.custom_currency_input).desired_width(52.0));
-                        if ui.small_button("Set").clicked() {
-                            let cleaned = normalize_currency_input(&s.custom_currency_input);
-                            if !cleaned.is_empty() {
-                                s.config.currency_symbol = cleaned;
-                                s.config_dirty = true;
-                                s.set_toast("Custom currency applied.");
-                            }
-                        }
-                        ui.separator();
-                        ui.label("Grid Carbon:");
-                        let regions = get_carbon_regions();
-                        let current_region = s.config.carbon_region.clone();
-                        egui::ComboBox::from_id_salt("carbon_region_combo")
-                            .selected_text(&current_region)
-                            .show_ui(ui, |ui| {
-                                for reg in regions {
-                                    if ui.selectable_label(s.config.carbon_region == reg.name, format!("{} ({:.0} g/kWh) - {}", reg.name, reg.g_per_kwh, reg.source)).clicked() {
-                                        s.config.carbon_region = reg.name.to_string();
-                                        s.config_dirty = true;
-                                    }
-                                }
-                            });
-                        if s.config.carbon_region == "Custom" {
-                            if ui.add(egui::DragValue::new(&mut s.config.custom_carbon_g_kwh).range(10.0..=1200.0).suffix(" g/kWh")).changed() {
-                                s.config_dirty = true;
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                // 3. Storage Location
-                let storage_path = get_energy_history_path();
-                let storage_str = storage_path.to_string_lossy().to_string();
-                app_subcard_frame(ui).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        draw_icon_inline(ui, 13.0, egui::Color32::LIGHT_BLUE, UiIcon::Folder);
-                        ui.label(egui::RichText::new("Data File:").strong().size(11.5));
-                        ui.label(egui::RichText::new(&storage_str).monospace().color(egui::Color32::LIGHT_BLUE).size(11.0));
-                        if icon_button(ui, UiIcon::Folder, egui::Color32::from_rgb(245, 158, 11), "Open Folder", None).clicked() {
-                            if let Some(parent) = storage_path.parent() {
-                                #[cfg(windows)]
-                                let _ = Command::new("explorer").arg(parent).status();
-                                #[cfg(target_os = "linux")]
-                                let _ = Command::new("xdg-open").arg(parent).status();
-                                #[cfg(target_os = "macos")]
-                                let _ = Command::new("open").arg(parent).status();
-                            }
-                        }
-                        if icon_button(ui, UiIcon::Copy, egui::Color32::from_rgb(147, 197, 253), "Copy Path", None).clicked() {
-                            copy_text_reliable(ui.ctx(), &storage_str);
-                            s.set_toast("Path copied to clipboard.");
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                // 4. Filter Buttons & Delete Actions (wrapped cleanly so Delete buttons never clip!)
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Filter Period:");
-                    ui.selectable_value(&mut s.energy_filter, EnergyFilter::All, "All Time");
-                    ui.selectable_value(&mut s.energy_filter, EnergyFilter::Today, "Today");
-                    ui.selectable_value(&mut s.energy_filter, EnergyFilter::Last7Days, "Last 7 Days");
-                    ui.selectable_value(&mut s.energy_filter, EnergyFilter::ThisMonth, "This Month");
-                    ui.selectable_value(&mut s.energy_filter, EnergyFilter::ThisYear, "This Year");
-
-                    ui.separator();
-
-                    if s.energy_filter != EnergyFilter::All {
-                        if icon_button(ui, UiIcon::Trash, egui::Color32::from_rgb(248, 113, 113), "Delete Selected Period", None).clicked() {
-                            let filter = s.energy_filter;
-                            s.energy_history.retain(|r| {
-                                let matches = match filter {
-                                    EnergyFilter::All => true,
-                                    EnergyFilter::Today => now_epoch.saturating_sub(r.timestamp) <= 86400,
-                                    EnergyFilter::Last7Days => now_epoch.saturating_sub(r.timestamp) <= 7 * 86400,
-                                    EnergyFilter::ThisMonth => now_epoch.saturating_sub(r.timestamp) <= 30 * 86400,
-                                    EnergyFilter::ThisYear => now_epoch.saturating_sub(r.timestamp) <= 365 * 86400,
-                                };
-                                !matches
-                            });
-                            s.save_energy_history();
-                            s.set_toast("Selected period data deleted.");
-                        }
-                    }
-
-                    if icon_button(
-                        ui,
-                        UiIcon::Trash,
-                        egui::Color32::WHITE,
-                        "Delete All Data",
-                        Some(egui::Color32::from_rgb(185, 28, 28)),
-                    )
-                    .clicked()
-                    {
-                        s.energy_history.clear();
-                        s.save_energy_history();
-                        s.set_toast("All energy history deleted.");
-                    }
-                });
-
-                ui.separator();
-
-                // 5. History Table
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if filtered_records.is_empty() {
-                        ui.add_space(20.0);
-                        ui.label(egui::RichText::new("No energy events recorded for this period yet. Leave the guard running to automatically accumulate power savings!").weak());
-                    } else {
-                        let table_cur = s.config.currency_symbol.clone();
-                        egui::Grid::new("energy_table")
-                            .striped(true)
-                            .min_col_width(100.0)
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new("Timestamp").strong());
-                                ui.label(egui::RichText::new("Event Type").strong());
-                                ui.label(egui::RichText::new("Duration").strong());
-                                ui.label(egui::RichText::new("Watts Saved").strong());
-                                ui.label(egui::RichText::new("kWh Saved").strong());
-                                ui.label(egui::RichText::new("Money Saved").strong());
-                                ui.end_row();
-
-                                for record in filtered_records.iter().rev() {
-                                    ui.label(&record.start_time);
-                                    let tag = if record.event_type == "sleep" { "Deep Sleep" } else { "Monitor Standby" };
-                                    ui.label(tag);
-                                    ui.label(format_time_compact(record.duration_secs as u32));
-                                    ui.label(format!("{:.0} W", record.watts_saved_avg));
-                                    ui.label(format!("{:.3} kWh", record.kwh_saved));
-                                    ui.label(format!("{}{:.2}", table_cur, record.cost_saved));
-                                    ui.end_row();
-                                }
-                            });
-                    }
-                });
-            });
-        }
-        // ====================================================================
-        // TAB 4: 120-SECOND AUTOMATED TEST & ISSUE REPORTER
-        // ====================================================================
-        else if s.active_tab == ActiveTab::Diagnostic {
-            egui::CentralPanel::default_margins().show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        icon_heading(
-                            ui,
-                            UiIcon::Activity,
-                            egui::Color32::from_rgb(244, 63, 94),
-                            "Autonomous System Power & Sleep Diagnostic Suite",
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if s.diag_session.active {
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Trash,
-                                    egui::Color32::from_rgb(248, 113, 113),
-                                    "Cancel Test",
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    s.diag_session.cancel("User cancelled test");
-                                    s.set_toast("Diagnostic cancelled.");
-                                }
-                            } else if s.diag_session.phase == DiagnosticPhase::Completed {
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Refresh,
-                                    egui::Color32::from_rgb(56, 189, 248),
-                                    "New Diagnostic",
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    s.diag_session = DiagnosticSession::default();
-                                }
-                            }
-                        });
-                    });
-                    ui.label(
-                        egui::RichText::new(
-                            "Autonomous multi-phase diagnostic engine that verifies sleep timers, browser media keep-awake hooks, microphone activity, simulated display-off and standby triggers, and live watt drops without cutting system power.",
-                        )
-                        .weak()
-                        .size(12.0),
-                    );
-                    ui.separator();
-
-                    let dark = ui.visuals().dark_mode;
-                    let now_epoch = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-
-                    // --------------------------------------------------------
-                    // STATE 1: IDLE / CANCELLED (Pre-Flight Consent & Presets)
-                    // --------------------------------------------------------
-                    if !s.diag_session.active && s.diag_session.phase != DiagnosticPhase::Completed {
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 4.0).max(280.0));
-                            icon_card_title(
-                                ui,
-                                UiIcon::Sliders,
-                                egui::Color32::from_rgb(56, 189, 248),
-                                "Diagnostic Test Configuration & Pre-Flight Verification",
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    "The diagnostic engine runs a synchronized test sequence to verify why laptops sleep unexpectedly during video playback, isolate zombie driver locks, and record real-time watt drops:",
-                                )
-                                .size(12.0),
-                            );
-                            ui.add_space(8.0);
-
-                            // Critical Hands-Off Warning Box
-                            let warn_fill = if dark {
-                                egui::Color32::from_rgb(69, 26, 3)
-                            } else {
-                                egui::Color32::from_rgb(254, 243, 199)
-                            };
-                            let warn_stroke = if dark {
-                                egui::Color32::from_rgb(180, 83, 9)
-                            } else {
-                                egui::Color32::from_rgb(245, 158, 11)
-                            };
-                            egui::Frame::new()
-                                .fill(warn_fill)
-                                .stroke(egui::Stroke::new(1.5, warn_stroke))
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(14, 12))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        draw_icon_inline(ui, 22.0, egui::Color32::from_rgb(245, 158, 11), UiIcon::Warning);
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("MANDATORY HANDS-OFF REQUIREMENT")
-                                                    .strong()
-                                                    .size(13.0)
-                                                    .color(if dark { egui::Color32::from_rgb(253, 230, 138) } else { egui::Color32::from_rgb(146, 64, 14) }),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Please DO NOT touch your keyboard or mouse once the test begins. Moving the mouse or pressing any key will immediately reset the operating system's natural idle timer and disrupt sleep evaluation. (The test logs accidental human input).",
-                                                )
-                                                .size(11.5)
-                                                .color(if dark { egui::Color32::from_rgb(254, 243, 199) } else { egui::Color32::from_rgb(120, 53, 15) }),
-                                            );
-                                            ui.add_space(3.0);
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Safety Guarantee: This test will NOT black out your display or suspend your PC; it captures system-level trigger events ('display_off_simulated' and 'sleep_simulated') while keeping your screen active.",
-                                                )
-                                                .size(11.0)
-                                                .color(if dark { egui::Color32::from_rgb(253, 230, 138) } else { egui::Color32::from_rgb(146, 64, 14) }),
-                                            );
-                                        });
-                                    });
-                                });
-
-                            ui.add_space(8.0);
-
-                            // Browser Isolation Check (Chrome Preference & Auto-Tab Closing)
-                            let chrome_found = crate::diag::find_chrome_executable().is_some();
-                            if chrome_found {
-                                egui::Frame::new()
-                                    .fill(if dark { egui::Color32::from_rgb(6, 78, 59) } else { egui::Color32::from_rgb(209, 250, 229) })
-                                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(16, 185, 129)))
-                                    .corner_radius(8.0)
-                                    .inner_margin(egui::Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            draw_icon_inline(ui, 18.0, egui::Color32::from_rgb(16, 185, 129), UiIcon::Check);
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new("Google Chrome Detected (Single-Tab Isolation & Auto-Closing Enabled)")
-                                                        .strong()
-                                                        .size(12.5)
-                                                        .color(if dark { egui::Color32::WHITE } else { egui::Color32::from_rgb(6, 95, 70) }),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new("Diagnostic media streams will launch in a dedicated isolated Chrome window (--new-window) and automatically close at Phase 6 without touching your personal browser tabs or windows.")
-                                                        .size(11.0)
-                                                        .color(if dark { egui::Color32::from_rgb(167, 243, 208) } else { egui::Color32::from_rgb(4, 120, 87) }),
-                                                );
-                                            });
-                                        });
-                                    });
-                            } else {
-                                egui::Frame::new()
-                                    .fill(if dark { egui::Color32::from_rgb(69, 26, 3) } else { egui::Color32::from_rgb(254, 243, 199) })
-                                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(245, 158, 11)))
-                                    .corner_radius(8.0)
-                                    .inner_margin(egui::Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            draw_icon_inline(ui, 18.0, egui::Color32::from_rgb(245, 158, 11), UiIcon::Warning);
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new("Google Chrome Not Detected (Single-Tab Isolation Recommended)")
-                                                        .strong()
-                                                        .size(12.5)
-                                                        .color(if dark { egui::Color32::from_rgb(253, 230, 138) } else { egui::Color32::from_rgb(146, 64, 14) }),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new("Google Chrome is strongly recommended for isolated tab auto-closing. The test will open in your default browser, which cannot be auto-closed.")
-                                                        .size(11.0)
-                                                        .color(if dark { egui::Color32::from_rgb(254, 243, 199) } else { egui::Color32::from_rgb(120, 53, 15) }),
-                                                );
-                                                if ui.button(egui::RichText::new("Install Google Chrome").size(11.0)).clicked() {
-                                                    crate::diag::open_browser_url("https://www.google.com/chrome/");
-                                                }
-                                            });
-                                        });
-                                    });
-                            }
-
-                            ui.add_space(6.0);
-
-                            // Hands-Off Input Shield Checkbox Card
-                            egui::Frame::new()
-                                .fill(if dark { egui::Color32::from_rgb(15, 23, 42) } else { egui::Color32::from_rgb(248, 250, 252) })
-                                .stroke(egui::Stroke::new(1.0, if dark { egui::Color32::from_rgb(51, 65, 85) } else { egui::Color32::from_rgb(203, 213, 225) }))
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        draw_icon_inline(ui, 18.0, egui::Color32::from_rgb(56, 189, 248), UiIcon::Shield);
-                                        ui.vertical(|ui| {
-                                            ui.checkbox(
-                                                &mut s.diag_session.input_shield_enabled,
-                                                egui::RichText::new("Hands-Off Input Shield (Freeze Mouse & Keyboard during test)").strong().size(12.5),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Temporarily swallows accidental mouse bumps and external keystrokes so table nudges do not reset sleep timers. (Buttons inside Agent Power Guard remain clickable. Emergency unlock: Press ESC 3 times quickly).",
-                                                )
-                                                .weak()
-                                                .size(11.0),
-                                            );
-                                        });
-                                    });
-                                });
-
-                            ui.add_space(10.0);
-
-                            // Test Scope Steps
-                            let phases_info = [
-                                ("1. Baseline Idle & Calibration", "Validates user input is 0, monitors baseline CPU/GPU/Disk, and checks sleep countdown continuity."),
-                                ("2. Synthetic Workload Pressure & Reverse Sleep Test", "Ramps controlled synthetic pressure (Autonomous Coding Agent AST compile bursts & scratch disk writes, Premiere Pro render stress). Executes Reverse Sleep Prevention Test to verify SmartGuard blocks sleep and protects active work!"),
-                                ("3. Revert Pressure & Recovery Check", "Reverts synthetic pressure to 0. Verifies CPU/GPU drops back to baseline (<8%) and confirms sleep countdown resumes without zombie driver locks."),
-                                ("4. Primary Media Stream Playback", "Automatically triggers a 4K test video in your browser. Verifies whether CoreAudio/WASAPI render hooks and OS DISPLAY requests activate. (Diagnoses why laptops sleep while watching movies!)."),
-                                ("5. Secondary Background Media Stream", "Launches a secondary background tab (lofi stream) to verify multi-stream audio mixing and background keep-awake behavior."),
-                                ("6. Audio/Mic Release & Zombie Driver Check", "Evaluates audio stop/close. Verifies whether speakers and microphones release sound pipelines without zombie locks."),
-                                ("7. Human Behavior vs Autonomous Agent Analysis", "Verifies autonomous coding agent background persistence without artificial mouse jitter."),
-                                ("8. Synthesis, Watt Profiling & Safe GitHub Issue Generation", "Compiles full Markdown report with hardware specs, auto-copies to clipboard, and builds safe 1-click GitHub issue."),
-                            ];
-
-                            for (title, desc) in phases_info {
-                                ui.horizontal(|ui| {
-                                    draw_icon_inline(ui, 12.0, egui::Color32::from_rgb(52, 211, 153), UiIcon::Check);
-                                    ui.label(egui::RichText::new(title).strong().size(12.0));
-                                });
-                                ui.label(egui::RichText::new(desc).weak().size(11.5));
-                                ui.add_space(3.0);
-                            }
-
-                            ui.add_space(14.0);
-
-                            // Pre-Flight Audio Advisory Banner
-                            if s.live_audio_render_active {
-                                egui::Frame::new()
-                                    .fill(if dark { egui::Color32::from_rgb(60, 45, 10) } else { egui::Color32::from_rgb(254, 243, 199) })
-                                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(245, 158, 11)))
-                                    .corner_radius(8.0)
-                                    .inner_margin(egui::Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            draw_icon_inline(ui, 18.0, egui::Color32::from_rgb(245, 158, 11), UiIcon::Warning);
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new("Pre-Flight Advisory: Active Background Audio Detected")
-                                                        .strong()
-                                                        .size(12.5)
-                                                        .color(if dark { egui::Color32::from_rgb(253, 230, 138) } else { egui::Color32::from_rgb(146, 64, 14) }),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "Audio session active from \"{}\" (Peak: {:.0}%). If running baseline idle tests, pause external media playback first to avoid inconclusive results.",
-                                                        if s.live_audio_render_app.is_empty() { "Media Player" } else { &s.live_audio_render_app },
-                                                        s.live_audio_render_peak * 100.0
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(if dark { egui::Color32::from_rgb(254, 243, 199) } else { egui::Color32::from_rgb(120, 53, 15) }),
-                                                );
-                                            });
-                                        });
-                                    });
-                                ui.add_space(8.0);
-                            }
-
-                            // Hardware Spec Scan Lock Banner
-                            let spec_scan_busy = s.watt_calc.spec_fetch_in_progress;
-                            if spec_scan_busy {
-                                egui::Frame::new()
-                                    .fill(if dark { egui::Color32::from_rgb(30, 41, 59) } else { egui::Color32::from_rgb(241, 245, 249) })
-                                    .corner_radius(6.0)
-                                    .inner_margin(egui::Margin::symmetric(10, 6))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new("Hardware specification scan is currently in progress... Please wait a few seconds before starting the diagnostic test.")
-                                                .size(11.5)
-                                                .color(if dark { egui::Color32::from_rgb(148, 163, 184) } else { egui::Color32::from_rgb(71, 85, 105) })
-                                        );
-                                    });
-                                ui.add_space(8.0);
-                            }
-
-                            // Duration Preset Selection & Start Action Buttons
-                            ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new("Select Diagnostic Test Duration:").strong().size(13.0));
-                                ui.add_space(6.0);
-
-                                ui.horizontal_wrapped(|ui| {
-                                    // 300s Deep Precision Button (Recommended)
-                                    let deep_btn = ui.add_enabled(
-                                        !spec_scan_busy,
-                                        egui::Button::new(
-                                            egui::RichText::new("I Agree — Start 300s Deep Diagnostic (Recommended)")
-                                                .strong()
-                                                .size(13.5)
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .min_size(egui::vec2(330.0, 48.0))
-                                        .fill(if spec_scan_busy { egui::Color32::from_rgb(100, 116, 139) } else { egui::Color32::from_rgb(14, 165, 233) })
-                                        .corner_radius(10.0),
-                                    );
-                                    if deep_btn.clicked() {
-                                        if !s.detected_specs.fetched {
-                                            trigger_spec_fetch_locked(&mut s, Arc::clone(&self.state));
-                                            s.set_toast("Hardware scan initiated. Please wait for completion before starting diagnostic.");
-                                        } else {
-                                            s.diag_session.start(now_epoch, crate::diag::DiagDurationMode::Deep300s);
-                                            if s.diag_session.input_shield_enabled {
-                                                crate::diag::InputShield::engage_shield(300);
-                                            }
-                                            s.set_toast("300s Deep Diagnostic started: Mouse & keyboard frozen!");
-                                        }
-                                    }
-
-                                    ui.add_space(10.0);
-
-                                    // 120s Rapid Button
-                                    let rapid_btn = ui.add_enabled(
-                                        !spec_scan_busy,
-                                        egui::Button::new(
-                                            egui::RichText::new("Start 120s Rapid Diagnostic")
-                                                .strong()
-                                                .size(13.5)
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .min_size(egui::vec2(250.0, 48.0))
-                                        .fill(if spec_scan_busy { egui::Color32::from_rgb(100, 116, 139) } else { egui::Color32::from_rgb(225, 29, 72) })
-                                        .corner_radius(10.0),
-                                    );
-                                    if rapid_btn.clicked() {
-                                        if !s.detected_specs.fetched {
-                                            trigger_spec_fetch_locked(&mut s, Arc::clone(&self.state));
-                                            s.set_toast("Hardware scan initiated. Please wait for completion before starting diagnostic.");
-                                        } else {
-                                            s.diag_session.start(now_epoch, crate::diag::DiagDurationMode::Rapid120s);
-                                            if s.diag_session.input_shield_enabled {
-                                                crate::diag::InputShield::engage_shield(120);
-                                            }
-                                            s.set_toast("120s Rapid Diagnostic started: Mouse & keyboard frozen!");
-                                        }
-                                    }
-                                });
-                            });
-                            ui.add_space(8.0);
-                        });
-                    }
-
-                    // --------------------------------------------------------
-                    // STATE 2: ACTIVE DIAGNOSTIC (Live Telemetry & Sensors)
-                    // --------------------------------------------------------
-                    else if s.diag_session.active {
-                        let sec = s.diag_session.elapsed_secs;
-                        let total = s.diag_session.total_secs;
-                        let phase = s.diag_session.phase;
-                        let pct = (sec as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-
-                        // Urgent Hands-Off Banner
-                        let alert_fill = if dark {
-                            egui::Color32::from_rgb(76, 5, 25)
-                        } else {
-                            egui::Color32::from_rgb(255, 228, 230)
-                        };
-                        let alert_stroke = if dark {
-                            egui::Color32::from_rgb(225, 29, 72)
-                        } else {
-                            egui::Color32::from_rgb(244, 63, 94)
-                        };
-                        egui::Frame::new()
-                            .fill(alert_fill)
-                            .stroke(egui::Stroke::new(1.5, alert_stroke))
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    draw_icon_inline(ui, 20.0, egui::Color32::from_rgb(244, 63, 94), UiIcon::Activity);
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("DIAGNOSTIC IN PROGRESS: {}s / {}s ({:?})", sec, total, s.diag_session.duration_mode))
-                                                .strong()
-                                                .size(14.0)
-                                                .color(if dark { egui::Color32::WHITE } else { egui::Color32::from_rgb(159, 18, 57) }),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new("PLEASE DO NOT TOUCH MOUSE OR KEYBOARD: Monitoring sleep countdown, dual media streams, mic capture, and watt drops...")
-                                                .size(12.0)
-                                                .color(if dark { egui::Color32::from_rgb(254, 205, 211) } else { egui::Color32::from_rgb(136, 19, 55) }),
-                                        );
-                                    });
-                                });
-                            });
-
-                        ui.add_space(8.0);
-
-                        // Progress Bar
-                        ui.add(
-                            egui::ProgressBar::new(pct)
-                                .text(format!("{}s / {}s — {}", sec, total, phase.label()))
-                                .animate(true),
-                        );
-
-                        ui.add_space(8.0);
-
-                        // Current Phase Description Card
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 4.0).max(280.0));
-                            ui.horizontal(|ui| {
-                                draw_icon_inline(ui, 14.0, egui::Color32::from_rgb(56, 189, 248), UiIcon::Clock);
-                                ui.label(egui::RichText::new(phase.label()).strong().size(13.0));
-                            });
-                            ui.label(egui::RichText::new(phase.description()).size(12.0));
-                            if s.diag_session.user_interrupted {
-                                ui.label(
-                                    egui::RichText::new("Notice: Human input detected during test. Idle countdown was reset.")
-                                        .color(egui::Color32::from_rgb(245, 158, 11))
-                                        .size(11.5),
-                                );
-                            }
-                        });
-
-                        ui.add_space(8.0);
-
-                        // Live Background Activity & Tab Inspector Card
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 4.0).max(280.0));
-                            icon_card_title(
-                                ui,
-                                UiIcon::Activity,
-                                egui::Color32::from_rgb(56, 189, 248),
-                                "Live Background Activity & Tab Inspector",
-                            );
-                            ui.add_space(4.0);
-
-                            // Background Activity description & remaining seconds in phase
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Background Status:").strong().size(12.0));
-                                ui.label(
-                                    egui::RichText::new(&s.diag_session.bg_activity_desc)
-                                        .size(12.0)
-                                        .color(egui::Color32::from_rgb(56, 189, 248)),
-                                );
-                            });
-                            ui.add_space(6.0);
-
-                            // Media Tab Status & Manual Force Close Button
-                            ui.horizontal_wrapped(|ui| {
-                                if s.diag_session.media_tabs_open {
-                                    draw_icon_inline(ui, 14.0, egui::Color32::from_rgb(245, 158, 11), UiIcon::Activity);
-                                    ui.label(
-                                        egui::RichText::new("Test Media Tab: OPEN (Playing in dedicated Chrome window | Holding audio keep-awake)")
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(245, 158, 11))
-                                            .size(12.0),
-                                    );
-                                    ui.add_space(8.0);
-                                    if icon_button(
-                                        ui,
-                                        UiIcon::Trash,
-                                        egui::Color32::WHITE,
-                                        "Close Test Tab Now & Force Next Phase",
-                                        Some(egui::Color32::from_rgb(225, 29, 72)),
-                                    )
-                                    .clicked()
-                                    {
-                                        s.diag_session.advance_to_phase6();
-                                        s.set_toast("Test media tab closed by user. Entering Phase 6.");
-                                    }
-                                } else {
-                                    draw_icon_inline(ui, 14.0, egui::Color32::from_rgb(52, 211, 153), UiIcon::Check);
-                                    ui.label(
-                                        egui::RichText::new("Test Media Tab: CLOSED (Audio pipelines released, 0 locks)")
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(52, 211, 153))
-                                            .size(12.0),
-                                    );
-                                }
-                            });
-                            ui.add_space(6.0);
-
-                            // Hands-Off Input Shield Status & Emergency Release Button
-                            ui.horizontal_wrapped(|ui| {
-                                if s.diag_session.input_shield_active {
-                                    draw_icon_inline(ui, 14.0, egui::Color32::from_rgb(56, 189, 248), UiIcon::Shield);
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Input Shield: ACTIVE (Swallowed {} accidental nudges | Emergency: 3x ESC quickly)",
-                                            s.diag_session.input_shield_nudges_filtered
-                                        ))
-                                        .strong()
-                                        .color(egui::Color32::from_rgb(56, 189, 248))
-                                        .size(12.0),
-                                    );
-                                    ui.add_space(8.0);
-                                    if icon_button(
-                                        ui,
-                                        UiIcon::Lock,
-                                        egui::Color32::WHITE,
-                                        "Emergency Release Keyboard & Mouse",
-                                        Some(egui::Color32::from_rgb(245, 158, 11)),
-                                    )
-                                    .clicked()
-                                    {
-                                        s.diag_session.input_shield_active = false;
-                                        s.diag_session.input_shield_enabled = false;
-                                        crate::diag::InputShield::release_shield();
-                                        s.set_toast("Input shield released. Keyboard and mouse restored.");
-                                    }
-                                } else {
-                                    draw_icon_inline(ui, 14.0, egui::Color32::from_rgb(148, 163, 184), UiIcon::Check);
-                                    ui.label(
-                                        egui::RichText::new("Input Shield: RELEASED (Keyboard and mouse active)")
-                                            .weak()
-                                            .size(12.0),
-                                    );
-                                }
-                            });
-                        });
-
-                        ui.add_space(8.0);
-
-                        // Live Multi-Sensor Readout Cards (5 Cards)
-                        ui.label(egui::RichText::new("Live Telemetry, System Triggers & Watt Meter:").strong().size(12.5));
-                        ui.add_space(4.0);
-
-                        let card_w = ((ui.available_width() - 40.0) / 6.0).max(110.0);
-
-                        let last_smp = s.diag_session.samples.last();
-                        let live_idle = last_smp.map(|sm| sm.idle_secs).unwrap_or(s.live_idle_secs);
-                        let live_cd = last_smp.and_then(|sm| sm.countdown_secs).unwrap_or(s.countdown_secs);
-                        let live_aud_act = last_smp.map(|sm| sm.audio_render_active).unwrap_or(s.media_lock_active);
-                        let live_peak = last_smp.map(|sm| sm.audio_peak).unwrap_or(s.mic_capture_peak);
-                        let live_mic = last_smp.map(|sm| sm.mic_capture_active).unwrap_or(false);
-                        let live_mic_peak = last_smp.map(|sm| sm.mic_peak).unwrap_or(0.0);
-                        let live_disp = last_smp.map(|sm| sm.display_power_request).unwrap_or(!s.cond9_power_requests.is_passing);
-                        let live_watts = last_smp.map(|sm| sm.est_active_watts).unwrap_or(105.0);
-                        let live_drop_disp = last_smp.map(|sm| (sm.est_active_watts - sm.est_display_off_watts).max(0.0)).unwrap_or(0.0);
-                        let live_drop_sleep = last_smp.map(|sm| (sm.est_active_watts - sm.est_sleep_watts).max(0.0)).unwrap_or(0.0);
-                        let intent_str = s.intent.display_label();
-
-                        ui.horizontal_wrapped(|ui| {
-                            // Card 1: Input Idle
-                            egui::Frame::new()
-                                .fill(if dark { egui::Color32::from_rgb(20, 27, 38) } else { egui::Color32::from_rgb(241, 245, 249) })
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w);
-                                    ui.label(egui::RichText::new("Input Idle").weak().size(11.0));
-                                    let idle_txt = format!("{}s", live_idle);
-                                    ui.label(egui::RichText::new(idle_txt).strong().size(16.0).color(egui::Color32::from_rgb(52, 211, 153)));
-                                    ui.label(egui::RichText::new(format!("Threshold: {}s", s.config.idle_threshold_secs)).weak().size(10.5));
-                                });
-
-                            // Card 2: Sleep Countdown & Triggers
-                            egui::Frame::new()
-                                .fill(if dark { egui::Color32::from_rgb(20, 27, 38) } else { egui::Color32::from_rgb(241, 245, 249) })
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w);
-                                    ui.label(egui::RichText::new("Sleep Countdown").weak().size(11.0));
-                                    let cd_txt = if s.all_conditions_pass {
-                                        format!("{}s", live_cd)
-                                    } else {
-                                        "HOLD".to_string()
-                                    };
-                                    let cd_col = if s.all_conditions_pass { egui::Color32::from_rgb(56, 189, 248) } else { egui::Color32::from_rgb(245, 158, 11) };
-                                    ui.label(egui::RichText::new(cd_txt).strong().size(16.0).color(cd_col));
-                                    ui.label(egui::RichText::new(if live_disp { "OS Lock: Active" } else { &intent_str }).weak().size(10.5));
-                                });
-
-                            // Card 3: Live System Wattage
-                            egui::Frame::new()
-                                .fill(if dark { egui::Color32::from_rgb(20, 27, 38) } else { egui::Color32::from_rgb(241, 245, 249) })
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w);
-                                    ui.label(egui::RichText::new("Live Power").weak().size(11.0));
-                                    ui.label(egui::RichText::new(format!("{:.1} W", live_watts)).strong().size(16.0).color(egui::Color32::from_rgb(251, 191, 36)));
-                                    ui.label(egui::RichText::new(format!("Drop: -{:.0}W | -{:.0}W", live_drop_disp, live_drop_sleep)).weak().size(10.5));
-                                });
-
-                            // Card 4: Audio Render Pipeline
-                            egui::Frame::new()
-                                .fill(if dark { egui::Color32::from_rgb(20, 27, 38) } else { egui::Color32::from_rgb(241, 245, 249) })
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w);
-                                    ui.label(egui::RichText::new("Audio Render").weak().size(11.0));
-                                    let aud_txt = if live_aud_act { "Playing" } else { "Idle / Muted" };
-                                    let aud_col = if live_aud_act { egui::Color32::from_rgb(52, 211, 153) } else { egui::Color32::from_rgb(148, 163, 184) };
-                                    ui.label(egui::RichText::new(aud_txt).strong().size(16.0).color(aud_col));
-                                    let peak_pct = (live_peak * 100.0).round();
-                                    ui.label(egui::RichText::new(format!("Peak: {:.0}%", peak_pct)).weak().size(10.5));
-                                });
-
-                            // Card 5: Audio Input / Microphone
-                            egui::Frame::new()
-                                .fill(if dark { egui::Color32::from_rgb(20, 27, 38) } else { egui::Color32::from_rgb(241, 245, 249) })
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w);
-                                    ui.label(egui::RichText::new("Microphone").weak().size(11.0));
-                                    let mic_txt = if live_mic { "Active Capture" } else { "Silent / Idle" };
-                                    let mic_col = if live_mic { egui::Color32::from_rgb(244, 63, 94) } else { egui::Color32::from_rgb(52, 211, 153) };
-                                    ui.label(egui::RichText::new(mic_txt).strong().size(15.0).color(mic_col));
-                                    let mic_pct = (live_mic_peak * 100.0).round();
-                                    ui.label(egui::RichText::new(format!("Mic Peak: {:.0}%", mic_pct)).weak().size(10.5));
-                                });
-
-                            // Card 6: Synthetic Workload & Reverse Sleep Prevention
-                            egui::Frame::new()
-                                .fill(if dark { egui::Color32::from_rgb(20, 27, 38) } else { egui::Color32::from_rgb(241, 245, 249) })
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(card_w);
-                                    ui.label(egui::RichText::new("Workload & Guard").weak().size(11.0));
-                                    let (wk_txt, wk_col) = if s.diag_session.workload_active {
-                                        ("Pressure: ON", egui::Color32::from_rgb(244, 63, 94))
-                                    } else if s.diag_session.revert_pressure_verified {
-                                        ("Revert: Pass", egui::Color32::from_rgb(52, 211, 153))
-                                    } else {
-                                        ("Idle / Standby", egui::Color32::from_rgb(148, 163, 184))
-                                    };
-                                    ui.label(egui::RichText::new(wk_txt).strong().size(15.0).color(wk_col));
-                                    let rev_txt = if s.diag_session.reverse_sleep_attempted {
-                                        if s.diag_session.reverse_sleep_blocked_by_guard {
-                                            "Reverse: Protected"
-                                        } else {
-                                            "Reverse: Failed"
-                                        }
-                                    } else {
-                                        "Reverse: Pending"
-                                    };
-                                    ui.label(egui::RichText::new(rev_txt).weak().size(10.5));
-                                });
-                        });
-
-                        ui.add_space(8.0);
-
-                        // Simulated System Triggers & Reverse Testing Status Row
-                        ui.horizontal_wrapped(|ui| {
-                            let disp_msg = match s.diag_session.display_off_simulated_at {
-                                Some(at) => format!("Display-Off: [TRIGGERED at {}s, Saved -{:.1}W]", at, s.diag_session.display_off_watt_drop),
-                                None => "Display-Off: [Evaluating Countdown...]".to_string(),
-                            };
-                            let disp_color = if s.diag_session.display_off_simulated_at.is_some() {
-                                egui::Color32::from_rgb(52, 211, 153)
-                            } else {
-                                egui::Color32::from_rgb(148, 163, 184)
-                            };
-                            ui.label(egui::RichText::new(disp_msg).strong().color(disp_color).size(12.0));
-
-                            ui.add_space(14.0);
-
-                            let sleep_msg = match s.diag_session.sleep_simulated_at {
-                                Some(at) => format!("Standby Sleep: [TRIGGERED at {}s, Saved -{:.1}W]", at, s.diag_session.sleep_watt_drop),
-                                None => "Standby Sleep: [Evaluating Countdown...]".to_string(),
-                            };
-                            let sleep_color = if s.diag_session.sleep_simulated_at.is_some() {
-                                egui::Color32::from_rgb(56, 189, 248)
-                            } else {
-                                egui::Color32::from_rgb(148, 163, 184)
-                            };
-                            ui.label(egui::RichText::new(sleep_msg).strong().color(sleep_color).size(12.0));
-
-                            ui.add_space(14.0);
-
-                            let rev_msg = if s.diag_session.reverse_sleep_attempted {
-                                if s.diag_session.reverse_sleep_blocked_by_guard {
-                                    "Reverse Sleep Test: [GUARD BLOCKED SLEEP - PASS]".to_string()
-                                } else {
-                                    "Reverse Sleep Test: [FAILED - SLEEP NOT BLOCKED]".to_string()
-                                }
-                            } else {
-                                "Reverse Sleep Test: [Standing By]".to_string()
-                            };
-                            let rev_color = if s.diag_session.reverse_sleep_attempted {
-                                if s.diag_session.reverse_sleep_blocked_by_guard {
-                                    egui::Color32::from_rgb(52, 211, 153)
-                                } else {
-                                    egui::Color32::from_rgb(244, 63, 94)
-                                }
-                            } else {
-                                egui::Color32::from_rgb(148, 163, 184)
-                            };
-                            ui.label(egui::RichText::new(rev_msg).strong().color(rev_color).size(12.0));
-
-                            ui.add_space(14.0);
-
-                            let rev_rec_msg = if s.diag_session.revert_pressure_triggered {
-                                if s.diag_session.revert_pressure_verified {
-                                    "Revert Recovery: [VERIFIED - BASELINE <8%]".to_string()
-                                } else {
-                                    "Revert Recovery: [MONITORING RESUME...]".to_string()
-                                }
-                            } else {
-                                "Revert Recovery: [Standing By]".to_string()
-                            };
-                            let rev_rec_color = if s.diag_session.revert_pressure_verified {
-                                egui::Color32::from_rgb(52, 211, 153)
-                            } else {
-                                egui::Color32::from_rgb(148, 163, 184)
-                            };
-                            ui.label(egui::RichText::new(rev_rec_msg).strong().color(rev_rec_color).size(12.0));
-                        });
-
-                        ui.add_space(10.0);
-
-                        // Live Event Timeline Table (Last 10 samples)
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 4.0).max(280.0));
-                            icon_card_title(
-                                ui,
-                                UiIcon::History,
-                                egui::Color32::from_rgb(168, 85, 247),
-                                "Live Event Log Stream & Watt Meter",
-                            );
-                            ui.add_space(4.0);
-
-                            egui::ScrollArea::vertical()
-                                .max_height(140.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for smp in s.diag_session.samples.iter().rev().take(10) {
-                                        let note_display = if smp.note.is_empty() {
-                                            format!("{}: Watts={:.1}W, Audio={}, CD={:?}", smp.phase.label(), smp.est_active_watts, smp.audio_render_active, smp.countdown_secs)
-                                        } else {
-                                            smp.note.clone()
-                                        };
-                                        ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new(format!("[{:02}s]", smp.second)).monospace().weak());
-                                            ui.label(egui::RichText::new(note_display).size(11.5));
-                                        });
-                                    }
-                                });
-                        });
-                    }
-
-                    // --------------------------------------------------------
-                    // STATE 3: COMPLETED (Report & Safe GitHub 1-Click Submission)
-                    // --------------------------------------------------------
-                    else if s.diag_session.phase == DiagnosticPhase::Completed {
-                        // Hero Completion Banner
-                        let comp_fill = if dark {
-                            egui::Color32::from_rgb(6, 78, 59)
-                        } else {
-                            egui::Color32::from_rgb(209, 250, 229)
-                        };
-                        let comp_stroke = if dark {
-                            egui::Color32::from_rgb(16, 185, 129)
-                        } else {
-                            egui::Color32::from_rgb(5, 150, 105)
-                        };
-                        egui::Frame::new()
-                            .fill(comp_fill)
-                            .stroke(egui::Stroke::new(1.0, comp_stroke))
-                            .corner_radius(8.0)
-                            .inner_margin(egui::Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    draw_icon_inline(ui, 20.0, egui::Color32::from_rgb(16, 185, 129), UiIcon::Check);
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("{}S AUTOMATED DIAGNOSTIC COMPLETE", s.diag_session.total_secs))
-                                                .strong()
-                                                .size(13.5)
-                                                .color(if dark { egui::Color32::WHITE } else { egui::Color32::from_rgb(6, 95, 70) }),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new("Sensor timeline captured, simulated triggers verified, watt profile recorded, and safe GitHub report generated.")
-                                                .size(11.5)
-                                                .color(if dark { egui::Color32::from_rgb(167, 243, 208) } else { egui::Color32::from_rgb(4, 120, 87) }),
-                                        );
-                                    });
-                                });
-                            });
-
-                        ui.add_space(8.0);
-
-                        // Quick Verification Summary Ribbon
-                        ui.horizontal_wrapped(|ui| {
-                            if s.diag_session.reverse_sleep_attempted {
-                                let (txt, col) = if s.diag_session.reverse_sleep_inconclusive || s.diag_session.external_audio_polluted_baseline {
-                                    ("Reverse Sleep: INCONCLUSIVE (External Audio Active)", egui::Color32::from_rgb(251, 191, 36))
-                                } else if s.diag_session.reverse_sleep_blocked_by_guard {
-                                    ("Reverse Sleep Test: PROTECTED (Guard Blocked Sleep)", egui::Color32::from_rgb(52, 211, 153))
-                                } else {
-                                    ("Reverse Sleep Test: FAILED (Sleep Allowed During Workload)", egui::Color32::from_rgb(244, 63, 94))
-                                };
-                                ui.label(egui::RichText::new(txt).strong().size(11.5).color(col));
-                                ui.add_space(12.0);
-                            }
-
-                            if s.diag_session.revert_pressure_triggered {
-                                let (txt, col) = if s.diag_session.revert_pressure_inconclusive || s.diag_session.external_audio_polluted_baseline {
-                                    ("Revert Pressure: INCONCLUSIVE (External Audio Active)", egui::Color32::from_rgb(251, 191, 36))
-                                } else if s.diag_session.revert_pressure_verified {
-                                    ("Revert Pressure: VERIFIED (Idle Restored Promptly)", egui::Color32::from_rgb(56, 189, 248))
-                                } else {
-                                    ("Revert Pressure: UNVERIFIED (Elevated Load Lingered)", egui::Color32::from_rgb(245, 158, 11))
-                                };
-                                ui.label(egui::RichText::new(txt).strong().size(11.5).color(col));
-                                ui.add_space(12.0);
-                            }
-
-                            if s.diag_session.display_off_simulated_at.is_some() || s.diag_session.sleep_simulated_at.is_some() {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Watt Drops: Disp -{:.0}W | Sleep -{:.0}W",
-                                        s.diag_session.display_off_watt_drop, s.diag_session.sleep_watt_drop
-                                    ))
-                                    .strong()
-                                    .size(11.5)
-                                    .color(egui::Color32::from_rgb(251, 191, 36)),
-                                );
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 4.0).max(280.0));
-                            icon_card_title(
-                                ui,
-                                UiIcon::Shield,
-                                egui::Color32::from_rgb(56, 189, 248),
-                                "Diagnostic Findings & Root Cause Analysis",
-                            );
-                            ui.add_space(6.0);
-
-                            for finding in &s.diag_session.findings {
-                                let (badge_col, border_col) = match finding.severity {
-                                    DiagSeverity::Critical => (egui::Color32::from_rgb(244, 63, 94), egui::Color32::from_rgb(159, 18, 57)),
-                                    DiagSeverity::Warning => (egui::Color32::from_rgb(245, 158, 11), egui::Color32::from_rgb(180, 83, 9)),
-                                    DiagSeverity::Info => (egui::Color32::from_rgb(52, 211, 153), egui::Color32::from_rgb(5, 150, 105)),
-                                };
-
-                                egui::Frame::new()
-                                    .fill(if dark { egui::Color32::from_rgb(20, 27, 38) } else { egui::Color32::from_rgb(248, 250, 252) })
-                                    .stroke(egui::Stroke::new(1.0, border_col))
-                                    .corner_radius(8.0)
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new(finding.severity.badge()).strong().color(badge_col));
-                                            ui.label(egui::RichText::new(&finding.title).strong().size(12.5));
-                                        });
-                                        ui.label(egui::RichText::new(&finding.description).size(11.5));
-                                        ui.add_space(2.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new("Recommendation:").strong().size(11.5).color(egui::Color32::from_rgb(56, 189, 248)));
-                                            ui.label(egui::RichText::new(&finding.recommendation).size(11.5));
-                                        });
-                                    });
-                                ui.add_space(4.0);
-                            }
-                        });
-
-                        ui.add_space(8.0);
-
-                        // Markdown Report Card & Action Buttons
-                        app_card_frame(ui).show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 4.0).max(280.0));
-                            icon_card_title(
-                                ui,
-                                UiIcon::Copy,
-                                egui::Color32::from_rgb(168, 85, 247),
-                                "Generated Diagnostic Report (Markdown)",
-                            );
-                            ui.add_space(4.0);
-
-                            ui.horizontal_wrapped(|ui| {
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Copy,
-                                    egui::Color32::WHITE,
-                                    "Copy Diagnostic Report",
-                                    Some(egui::Color32::from_rgb(37, 99, 235)),
-                                )
-                                .clicked()
-                                {
-                                    copy_text_reliable(ui.ctx(), &s.diag_session.generated_report);
-                                    s.set_toast("Full diagnostic report copied to clipboard!");
-                                }
-
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Globe,
-                                    egui::Color32::WHITE,
-                                    "Report Issue on GitHub",
-                                    Some(egui::Color32::from_rgb(16, 185, 129)),
-                                )
-                                .on_hover_text("Copies full report to clipboard and opens safe GitHub issue creator (no URL length limits)")
-                                .clicked()
-                                {
-                                    // 1. Copy complete unabridged markdown report to clipboard
-                                    copy_text_reliable(ui.ctx(), &s.diag_session.generated_report);
-
-                                    // 2. Save full report locally to file
-                                    if let Ok(user_profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-                                        let report_path = std::path::Path::new(&user_profile).join("agent-power-guard-diagnostic.md");
-                                        let _ = std::fs::write(&report_path, &s.diag_session.generated_report);
-                                    }
-
-                                    // 3. Inform user via toast
-                                    s.set_toast("Full report copied to clipboard! Paste (Ctrl+V) into GitHub issue body.");
-
-                                    // 4. Generate safe compact prefilled issue URL
-                                    let safe_url = s.diag_session.build_safe_github_issue_url(
-                                        if s.detected_specs.os_name.is_empty() { "Windows 11 / Windows 10" } else { &s.detected_specs.os_name },
-                                        if s.detected_specs.cpu_brand.is_empty() { "Detected CPU" } else { &s.detected_specs.cpu_brand },
-                                        if s.detected_specs.gpu_name.is_empty() { "Integrated/Dedicated GPU" } else { &s.detected_specs.gpu_name },
-                                    );
-                                    open_browser_url(&safe_url);
-                                }
-
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Download,
-                                    egui::Color32::from_rgb(56, 189, 248),
-                                    "Save Report to File",
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    if let Ok(user_profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-                                        let report_path = std::path::Path::new(&user_profile).join("agent-power-guard-diagnostic.md");
-                                        if std::fs::write(&report_path, &s.diag_session.generated_report).is_ok() {
-                                            s.set_toast(&format!("Report saved to {}", report_path.display()));
-                                        }
-                                    }
-                                }
-
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Refresh,
-                                    egui::Color32::from_rgb(148, 163, 184),
-                                    "Run New Test",
-                                    None,
-                                )
-                                .clicked()
-                                {
-                                    s.diag_session = DiagnosticSession::default();
-                                }
-                            });
-
-                            ui.add_space(6.0);
-
-                            egui::ScrollArea::vertical()
-                                .max_height(260.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    let mut report_clone = s.diag_session.generated_report.clone();
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut report_clone)
-                                            .desired_width(f32::INFINITY)
-                                            .font(egui::TextStyle::Monospace)
-                                            .interactive(true),
-                                    );
-                                });
-                        });
-                    }
-
-                    ui.add_space(20.0);
-                });
-            });
-        }
-        // ====================================================================
-        // TAB 5: ALERTS, UPDATES & SOFTWARE MANAGEMENT VIEW
-        // ====================================================================
-        else if s.active_tab == ActiveTab::Notifications {
-            egui::CentralPanel::default_margins().show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        icon_heading(
-                            ui,
-                            UiIcon::Bell,
-                            egui::Color32::from_rgb(168, 85, 247),
-                            "Alerts, Updates & Software Management",
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if icon_button(
-                                ui,
-                                UiIcon::Bell,
-                                egui::Color32::WHITE,
-                                "Send Test Notification",
-                                Some(egui::Color32::from_rgb(124, 58, 237)),
-                            )
-                            .clicked()
-                            {
-                                send_notification(&s.config, &NotificationEvent::TestMessage);
-                                s.set_toast("Test notification dispatched across configured channels.");
-                            }
-                        });
-                    });
-
-                    ui.add_space(8.0);
-
-                    // Card 1: Software Updates (In-Panel Auto-Updater — GitHub Public Releases API)
-                    let state_arc = self.state.clone();
-                    app_card_frame(ui).show(ui, |ui| {
-                        icon_card_title(
-                            ui,
-                            UiIcon::Download,
-                            egui::Color32::from_rgb(56, 189, 248),
-                            "Software Updates (GitHub Public Releases)",
-                        );
-                        ui.add_space(4.0);
-                        let latest_label = s
-                            .update_latest_tag
-                            .as_deref()
-                            .unwrap_or("Not checked yet (click 'Check & List Releases')");
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Installed:").weak());
-                            ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).strong().color(egui::Color32::from_rgb(96, 165, 250)));
-                            ui.separator();
-                            ui.label(egui::RichText::new("Latest on GitHub:").weak());
-                            ui.label(egui::RichText::new(latest_label).strong().color(egui::Color32::from_rgb(52, 211, 153)));
-                        });
-                        ui.add_space(6.0);
-
-                        let dl_ready_path = s.update_downloaded_path.clone();
-                        let dl_ready_ver = s.update_downloaded_version.clone();
-                        let dl_busy = s.update_download_in_progress;
-                        let chk_busy = s.update_check_in_progress;
-                        let upd_avail = s.update_available.clone();
-
-                        ui.horizontal_wrapped(|ui| {
-                            if chk_busy {
-                                ui.label("Checking GitHub releases...");
-                            } else if icon_button(
-                                ui,
-                                UiIcon::Search,
-                                egui::Color32::WHITE,
-                                "Check & List Releases",
-                                Some(egui::Color32::from_rgb(37, 99, 235)),
-                            )
-                            .clicked()
-                            {
-                                trigger_update_check_locked(&mut s, state_arc.clone());
-                            }
-
-                            if let Some(ref p) = dl_ready_path {
-                                let ver_lbl = dl_ready_ver.as_deref().unwrap_or("Update");
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Check,
-                                    egui::Color32::WHITE,
-                                    format!("Install {} & Restart", ver_lbl),
-                                    Some(egui::Color32::from_rgb(16, 185, 129)),
-                                )
-                                .clicked()
-                                {
-                                    if let Err(err) = install_downloaded_update(p) {
-                                        s.set_toast(err);
-                                    }
-                                }
-                            } else if dl_busy {
-                                ui.label("Downloading update in background...");
-                            } else if let Some(ref new_ver) = upd_avail {
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Download,
-                                    egui::Color32::WHITE,
-                                    format!("Update Now ({})", new_ver),
-                                    Some(egui::Color32::from_rgb(16, 185, 129)),
-                                )
-                                .clicked()
-                                {
-                                    trigger_update_download_locked(&mut s, state_arc.clone(), Some(new_ver.clone()));
-                                }
-                            }
-
-                            if ui.checkbox(&mut s.config.check_for_updates, "Auto-check daily via GitHub API").changed() {
-                                s.config_dirty = true;
-                            }
-                        });
-
-                        if let Some(msg) = &s.update_check_status_msg {
-                            ui.add_space(4.0);
-                            ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(147, 197, 253)).size(12.0));
-                        }
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new("Windows Defender note: Release binaries are unsigned. If downloading manually in Chrome/Edge, click Keep -> Show more -> Keep anyway (or More info -> Run anyway).")
-                                .weak()
-                                .size(11.0),
-                        );
-
-                        if !s.available_releases.is_empty() {
-                            ui.add_space(6.0);
-                            ui.collapsing(format!("All Published Releases ({} versions)", s.available_releases.len()), |ui| {
-                                let latest_tag = s.update_latest_tag.clone();
-                                let current_clean = env!("CARGO_PKG_VERSION");
-                                let releases_snapshot = s.available_releases.clone();
-                                let mut download_tag_req: Option<String> = None;
-
-                                egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
-                                    for rel in &releases_snapshot {
-                                        let is_latest = latest_tag.as_deref() == Some(rel.tag.as_str());
-                                        let is_installed = rel.tag.trim_start_matches('v') == current_clean;
-                                        app_subcard_frame(ui).show(ui, |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(egui::RichText::new(&rel.tag).strong());
-                                                if is_latest {
-                                                    ui.label(egui::RichText::new("[LATEST]").color(egui::Color32::from_rgb(52, 211, 153)).strong().size(11.0));
-                                                }
-                                                if is_installed {
-                                                    ui.label(egui::RichText::new("[INSTALLED]").color(egui::Color32::from_rgb(96, 165, 250)).strong().size(11.0));
-                                                }
-                                                if !rel.published_at.is_empty() {
-                                                    ui.label(egui::RichText::new(&rel.published_at).weak().size(11.0));
-                                                }
-                                                if !is_installed && !dl_busy && ui.small_button("Download & Install").clicked() {
-                                                    download_tag_req = Some(rel.tag.clone());
-                                                }
-                                            });
-                                            let first_line = rel
-                                                .body
-                                                .lines()
-                                                .find(|l| !l.trim().is_empty() && !l.trim().starts_with("---"))
-                                                .unwrap_or(&rel.name);
-                                            ui.label(egui::RichText::new(first_line).weak().size(11.0));
-                                        });
-                                        ui.add_space(4.0);
-                                    }
-                                });
-
-                                if let Some(tag_req) = download_tag_req {
-                                    trigger_update_download_locked(&mut s, state_arc.clone(), Some(tag_req));
-                                }
-                            });
-                        }
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Card 2: Outbound Notification Channels (aligned 2-column grid)
-                    app_card_frame(ui).show(ui, |ui| {
-                        icon_card_title(
-                            ui,
-                            UiIcon::Bell,
-                            egui::Color32::from_rgb(168, 85, 247),
-                            "Outbound Notification Channels",
-                        );
-                        ui.add_space(6.0);
-                        egui::Grid::new("notify_channels_grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
-                            ui.label(egui::RichText::new("ntfy URL:").strong());
-                            if ui.add(egui::TextEdit::singleline(&mut s.config.notify_ntfy_url).desired_width(420.0).hint_text("https://ntfy.sh/your_private_topic")).changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.end_row();
-
-                            ui.label("ntfy Token (optional):");
-                            if ui.add(egui::TextEdit::singleline(&mut s.config.notify_ntfy_token).desired_width(420.0).password(true).hint_text("Bearer token if topic is protected")).changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.end_row();
-
-                            ui.label(egui::RichText::new("Telegram Bot Token:").strong());
-                            if ui.add(egui::TextEdit::singleline(&mut s.config.notify_telegram_token).desired_width(420.0).password(true).hint_text("123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ")).changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.end_row();
-
-                            ui.label(egui::RichText::new("Telegram Chat ID:").strong());
-                            if ui.add(egui::TextEdit::singleline(&mut s.config.notify_telegram_chat_id).desired_width(420.0).hint_text("-100123456789 or user id")).changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.end_row();
-
-                            ui.label(egui::RichText::new("Webhook URL (POST):").strong());
-                            if ui.add(egui::TextEdit::singleline(&mut s.config.notify_webhook_url).desired_width(420.0).hint_text("https://discord.com/api/webhooks/... or custom server")).changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.end_row();
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Card 3: Event Subscriptions
-                    app_card_frame(ui).show(ui, |ui| {
-                        icon_card_title(
-                            ui,
-                            UiIcon::Bolt,
-                            egui::Color32::from_rgb(245, 158, 11),
-                            "Trigger Events",
-                        );
-                        ui.add_space(6.0);
-
-                        if ui.checkbox(&mut s.config.notify_on_sleep_imminent, "Sleep Imminent (Grace period countdown reaches 30 seconds)").changed() {
-                            s.config_dirty = true;
-                        }
-
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut s.config.notify_on_blocked_long, "Machine Blocked for longer than:").changed() {
-                                s.config_dirty = true;
-                            }
-                            if ui.add(egui::DragValue::new(&mut s.config.notify_blocked_long_hours).range(1..=12)).changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.label("hours");
-                        });
-
-                        if ui.checkbox(&mut s.config.notify_on_lease_ended, "Agent Lease Concluded / Expired").changed() {
-                            s.config_dirty = true;
-                        }
-
-                        if ui.checkbox(&mut s.config.notify_on_pc_woke, "System Resumed from Sleep").changed() {
-                            s.config_dirty = true;
-                        }
-
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut s.config.notify_on_guard_paused_long, "Master Guard Disabled for longer than:").changed() {
-                                s.config_dirty = true;
-                            }
-                            if ui.add(egui::DragValue::new(&mut s.config.notify_guard_paused_hours).range(1..=24)).changed() {
-                                s.config_dirty = true;
-                            }
-                            ui.label("hours");
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Card 4: Privacy Guarantee
-                    app_subcard_frame(ui).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            draw_icon_inline(ui, 14.0, egui::Color32::from_rgb(52, 211, 153), UiIcon::Lock);
-                            ui.label(egui::RichText::new("Privacy Guarantee: No telemetry is sent. Channels start blank and secrets stay strictly local on your machine.").weak().size(12.0));
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Card 5: Software Management & Uninstall
-                    app_card_frame(ui).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            icon_card_title(
-                                ui,
-                                UiIcon::Trash,
-                                egui::Color32::from_rgb(248, 113, 113),
-                                "Software Management",
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if icon_button(
-                                    ui,
-                                    UiIcon::Trash,
-                                    egui::Color32::WHITE,
-                                    "Uninstall Software...",
-                                    Some(egui::Color32::from_rgb(185, 28, 28)),
-                                )
-                                .clicked()
-                                {
-                                    s.uninstall_status_msg = None;
-                                    s.show_uninstall_modal = true;
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("Cleanly remove startup tasks, unregister background service, optionally wipe saved config/history, and launch the uninstaller.").weak().size(12.0));
-                    });
-                });
-            });
-        }
-        // ====================================================================
-        // TAB 5: WEB & MOBILE REMOTE VIEW
-        // ====================================================================
-        else if s.active_tab == ActiveTab::Remote {
-            egui::CentralPanel::default_margins().show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_space(4.0);
-                    icon_heading(
-                        ui,
-                        UiIcon::Globe,
-                        egui::Color32::from_rgb(96, 165, 250),
-                        "Web & Mobile Remote Dashboard",
-                    );
-                    ui.label(egui::RichText::new("Control Agent Power Guard from your phone, tablet, or another browser on your local Wi-Fi.").weak().size(12.0));
-                    ui.separator();
-
-                    // Card 1: LAN Access Toggle & API Security
-                    app_card_frame(ui).show(ui, |ui| {
-                        icon_card_title(
-                            ui,
-                            UiIcon::Lock,
-                            egui::Color32::from_rgb(52, 211, 153),
-                            "API & Network Security",
-                        );
-                        ui.add_space(4.0);
-
-                        if ui.checkbox(&mut s.config.allow_lan_access, egui::RichText::new("Allow access from local network (LAN)").strong()).changed() {
-                            s.config_dirty = true;
-                        }
-                        ui.label(egui::RichText::new("When disabled (default), only this computer (127.0.0.1) can reach the API and dashboard. When enabled, other devices on your Wi-Fi/LAN can connect.").weak().size(12.0));
-
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("API Token:").strong());
-                            let masked_token = format!("{}...{}", &s.api_token[..8], &s.api_token[56..]);
-                            ui.label(egui::RichText::new(&masked_token).monospace().color(egui::Color32::from_rgb(245, 158, 11)));
-
-                            if icon_button(ui, UiIcon::Copy, egui::Color32::from_rgb(147, 197, 253), "Copy Token", None).clicked() {
-                                copy_text_reliable(ui.ctx(), &s.api_token);
-                                s.set_toast("API token copied to clipboard.");
-                            }
-
-                            if icon_button(ui, UiIcon::Refresh, egui::Color32::from_rgb(245, 158, 11), "Regenerate Token", None).clicked() {
-                                let new_token = regenerate_api_token();
-                                s.api_token = new_token;
-                                s.set_toast("API token regenerated successfully.");
-                            }
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    let local_url = format!("http://{}:{}/#t={}", s.local_ip, s.config.web_server_port, s.api_token);
-
-                    // Card 2: Mobile Remote URL & QR Pairing
-                    app_card_frame(ui).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            icon_card_title(
-                                ui,
-                                UiIcon::Globe,
-                                egui::Color32::from_rgb(52, 211, 153),
-                                "Remote Mobile URL",
-                            );
-                            ui.label(egui::RichText::new(&local_url).strong().size(13.0).color(egui::Color32::from_rgb(52, 211, 153)));
-
-                            if icon_button(ui, UiIcon::Globe, egui::Color32::WHITE, "Open in Browser", Some(egui::Color32::from_rgb(37, 99, 235))).clicked() {
-                                #[cfg(windows)]
-                                let _ = Command::new("cmd").args(["/c", "start", &local_url]).creation_flags(CREATE_NO_WINDOW).status();
-                                #[cfg(target_os = "linux")]
-                                let _ = Command::new("xdg-open").arg(&local_url).status();
-                                #[cfg(target_os = "macos")]
-                                let _ = Command::new("open").arg(&local_url).status();
-                            }
-
-                            if icon_button(ui, UiIcon::Copy, egui::Color32::from_rgb(147, 197, 253), "Copy Link with Token", None).clicked() {
-                                copy_text_reliable(ui.ctx(), &local_url);
-                                s.set_toast("Mobile remote link with token copied to clipboard.");
-                            }
-                        });
-
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Open this URL on your phone while connected to the same Wi-Fi. The token fragment auto-authenticates your phone so you can view live condition graphs, monitor countdown, put the PC to sleep immediately, postpone sleep, or grant/release agent leases.").weak());
-
-                        // Phase 4.2: QR Code for Pairing
-                        if let Ok(qr) = crate::qr::QrCode::encode_text(&local_url, crate::qr::QrEcLevel::L) {
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                let qr_pixels = 160.0;
-                                let (rect, _response) = ui.allocate_exact_size(egui::Vec2::splat(qr_pixels), egui::Sense::hover());
-                                let painter = ui.painter_at(rect);
-                                painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
-                                let cell = qr_pixels / qr.size as f32;
-                                for y in 0..qr.size {
-                                    for x in 0..qr.size {
-                                        if qr.get_module(x, y) {
-                                            let min = rect.min + egui::vec2(x as f32 * cell, y as f32 * cell);
-                                            let cell_rect = egui::Rect::from_min_size(min, egui::Vec2::splat(cell));
-                                            painter.rect_filled(cell_rect, 0.0, egui::Color32::BLACK);
-                                        }
-                                    }
-                                }
-
-                                ui.vertical(|ui| {
-                                    ui.add_space(4.0);
-                                    icon_card_title(
-                                        ui,
-                                        UiIcon::Search,
-                                        egui::Color32::from_rgb(96, 165, 250),
-                                        "Scan with Phone Camera to Pair",
-                                    );
-                                    ui.label(egui::RichText::new("Scan this QR code with your camera app to open the remote dashboard with your authentication token pre-configured.").weak().size(12.0));
-                                    ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        draw_icon_inline(ui, 13.0, egui::Color32::from_rgb(245, 158, 11), UiIcon::Warning);
-                                        ui.label(egui::RichText::new("Security Warning:").strong().color(egui::Color32::from_rgb(245, 158, 11)));
-                                    });
-                                    ui.label(egui::RichText::new("This QR code grants full control over your PC's power management and embeds your secret API token. Do not share, publish, or take public screenshots of this code.").weak().size(11.0));
-                                });
-                            });
-                        }
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Card 3: AI Agent Profiles One-Click Selector
-                    app_card_frame(ui).show(ui, |ui| {
-                        icon_card_title(
-                            ui,
-                            UiIcon::Cpu,
-                            egui::Color32::from_rgb(56, 189, 248),
-                            "AI Agent Profiles (One-Click Presets)",
-                        );
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("Apply tailored process watchlists and thresholds for specific AI coding tools and workloads:").weak().size(12.0));
-                        ui.add_space(8.0);
-
-                        let profiles = get_built_in_profiles();
-                        ui.horizontal_wrapped(|ui| {
-                            for p in &profiles {
-                                if icon_button(ui, UiIcon::Bolt, egui::Color32::from_rgb(245, 158, 11), &p.name, None).clicked() {
-                                    s.config.agent_keywords = p.keywords.clone();
-                                    s.config.agent_cpu_threshold = p.agent_cpu_threshold;
-                                    s.config.gpu_threshold_pct = p.gpu_threshold_pct;
-                                    s.config_dirty = true;
-                                    s.set_toast(format!("Applied profile: {} ({})", p.name, p.keywords));
-                                }
-                            }
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Card 4: Wake-on-LAN Remote Turn-On
-                    app_subcard_frame(ui).show(ui, |ui| {
-                        icon_card_title(
-                            ui,
-                            UiIcon::Bolt,
-                            egui::Color32::from_rgb(245, 158, 11),
-                            "Turning PC Back On (Wake-on-LAN)",
-                        );
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("When your PC enters sleep, the CPU is suspended and the web server pauses. To wake it remotely, send a standard Wake-on-LAN (WoL) magic packet from your phone, router, or the CLI relay.").weak());
-                        ui.add_space(8.0);
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Target PC MAC Address:").strong());
-                            ui.label(egui::RichText::new(&s.mac_address).monospace().color(egui::Color32::from_rgb(96, 165, 250)));
-                            if icon_button(ui, UiIcon::Copy, egui::Color32::from_rgb(147, 197, 253), "Copy MAC", None).clicked() {
-                                copy_text_reliable(ui.ctx(), &s.mac_address);
-                                s.set_toast("MAC address copied.");
-                            }
-
-                            ui.separator();
-                            ui.label(egui::RichText::new("Port:").strong());
-                            ui.label(egui::RichText::new("9 (Standard WoL UDP)").monospace());
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Card 5: HTTP API Endpoints Reference
-                    app_card_frame(ui).show(ui, |ui| {
-                        icon_card_title(
-                            ui,
-                            UiIcon::Sliders,
-                            egui::Color32::from_rgb(147, 197, 253),
-                            "Lightweight Agent Heartbeat API Reference",
-                        );
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("Any AI agent, CLI script, or IDE hook can invoke these endpoints on localhost to control sleep:").weak());
-                        ui.add_space(6.0);
-
-                        egui::Grid::new("api_routes_grid").striped(true).min_col_width(120.0).show(ui, |ui| {
-                            ui.label(egui::RichText::new("Endpoint").strong());
-                            ui.label(egui::RichText::new("Method").strong());
-                            ui.label(egui::RichText::new("Description").strong());
-                            ui.label(egui::RichText::new("CLI Example").strong());
-                            ui.end_row();
-
-                            ui.label("POST /api/lease?mins=30&reason=Build");
-                            ui.label("GET / POST");
-                            ui.label("Block sleep for N minutes with a named lease");
-                            ui.label("agent-power-guard lease 30 \"Build\"");
-                            ui.end_row();
-
-                            ui.label("POST /api/release");
-                            ui.label("GET / POST");
-                            ui.label("Release the active agent lease");
-                            ui.label("agent-power-guard release");
-                            ui.end_row();
-
-                            ui.label("GET /api/status");
-                            ui.label("GET");
-                            ui.label("Get live JSON metrics, conditions, countdown");
-                            ui.label("agent-power-guard status");
-                            ui.end_row();
-
-                            ui.label("POST /api/postpone?mins=15");
-                            ui.label("GET / POST");
-                            ui.label("Postpone sleep by 15 minutes");
-                            ui.label("agent-power-guard postpone 15");
-                            ui.end_row();
-
-                            ui.label("POST /api/sleep");
-                            ui.label("GET / POST");
-                            ui.label("Put the PC to sleep immediately");
-                            ui.label("agent-power-guard sleep");
-                            ui.end_row();
-                        });
-                    });
-                });
-            });
-        }
-    }
-}
-
 // ----------------------------------------------------------------------------
 // Application Entry Point
 // ----------------------------------------------------------------------------
@@ -12310,14 +7160,21 @@ fn main() -> eframe::Result<()> {
     // 1. Check for CLI Subcommands & Flags
     let args: Vec<String> = std::env::args().collect();
     let mut start_in_tray = false;
+    let mut start_page = None;
     if args.len() > 1 {
         let first_arg = args[1].to_lowercase();
         if first_arg == "--tray" || first_arg == "--minimized" || first_arg == "-t" {
             start_in_tray = true;
+        } else if first_arg == "--page" {
+            start_page = args.get(2).and_then(|name| Page::from_name(name));
         } else {
             handle_cli_command(&args);
             return Ok(());
         }
+    } else if std::env::var_os("CLAUDE_PROJECT_DIR").is_some() {
+        // Older versions of Claude Code start a hook without its arguments.
+        agents::run_hook("Claude Code");
+        return Ok(());
     }
 
     // 2. Load Configuration & Initialize State
@@ -12325,13 +7182,17 @@ fn main() -> eframe::Result<()> {
     if config.run_at_startup {
         set_startup_task(true);
     }
-    let state = Arc::new(Mutex::new(SharedState::new(config)));
+    let mut shared = SharedState::new(config);
+    if let Some(page) = start_page {
+        shared.page = page;
+    }
+    let state = Arc::new(Mutex::new(shared));
 
     // 3. Configure GUI Viewport
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Agent Power Guard")
-            .with_inner_size([1040.0, 740.0])
+            .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([780.0, 520.0])
             .with_visible(!start_in_tray)
             .with_active(!start_in_tray),
@@ -12370,8 +7231,6 @@ mod tests {
         cfg.pc_disk_threshold_kbps = 5000.0;
         cfg.pc_net_threshold_kbps = 100.0;
         cfg.spike_filter_secs = 15;
-        cfg.gpu_threshold_pct = 5.0;
-        cfg.gpu_baseline_margin_pct = 5.0;
         cfg.grace_period_secs = 30;
         cfg.guard_enabled = true;
         cfg.cond7_spike_filter_enabled = false;
@@ -12393,7 +7252,6 @@ mod tests {
             whole_pc_cpu: 5.0,
             whole_pc_disk_kbps: 50.0,
             whole_pc_net_kbps: 20.0,
-            gpu_util: 1.0,
             mic_active: false,
             cam_active: false,
             mic_cam_app: String::new(),
@@ -12435,10 +7293,18 @@ mod tests {
             ..Default::default()
         };
 
-        // 179s idle -> blocked
-        metrics.idle_secs = 179;
+        // Moments after the last input the PC is in use
+        metrics.idle_secs = 20;
         let d = eval_app(&cfg, &metrics, &mut state);
         assert!(!d.all_conditions_pass);
+        assert!(d.human_present);
+        assert!(!d.trigger_sleep);
+
+        // 179s idle -> counting down, but not there yet
+        metrics.idle_secs = 179;
+        let d = eval_app(&cfg, &metrics, &mut state);
+        assert!(!d.human_present);
+        assert!(!d.trigger_sleep);
         assert!(!d.cond1_idle.is_passing);
 
         // 180s idle -> passes
@@ -12579,28 +7445,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cond10_gpu_boundary() {
-        let cfg = make_test_config(); // gpu_threshold_pct = 5.0, gpu_baseline_margin_pct = 5.0
-        let mut metrics = make_passing_metrics();
-        let mut state = EvaluationState {
-            countdown_secs: 180,
-            last_wall_clock_secs: 999,
-            ..Default::default()
-        };
-
-        // 4.9% passive idle sample trains baseline floor to 4.9% -> passes
-        metrics.gpu_util = 4.9;
-        let d = eval_app(&cfg, &metrics, &mut state);
-        assert!(d.cond10_gpu.is_passing);
-
-        // 12.0% > effective cutoff (4.9% floor + 5.0% margin = 9.9%) -> blocks!
-        metrics.gpu_util = 12.0;
-        let d = eval_app(&cfg, &metrics, &mut state);
-        assert!(!d.cond10_gpu.is_passing);
-        assert!(!d.all_conditions_pass);
-    }
-
-    #[test]
     fn test_cond11_mic_cam_active() {
         let cfg = make_test_config();
         let mut metrics = make_passing_metrics();
@@ -12628,13 +7472,11 @@ mod tests {
         let mut cfg = make_test_config();
         cfg.cond1_idle_enabled = false;
         cfg.cond2_agent_cpu_enabled = false;
-        cfg.cond10_gpu_enabled = false;
         cfg.cond11_mic_cam_enabled = false;
 
         let mut metrics = make_passing_metrics();
         metrics.idle_secs = 10;
         metrics.max_agent_cpu = 20.0;
-        metrics.gpu_util = 80.0;
         metrics.mic_active = true;
 
         let mut state = EvaluationState {
@@ -12673,7 +7515,7 @@ mod tests {
         state.postponed_until_epoch_secs = Some(1500);
         let d = eval_app(&cfg, &metrics, &mut state);
         assert!(!d.all_conditions_pass);
-        assert!(d.blockers.iter().any(|b| b.contains("Postponed")));
+        assert!(d.blockers.iter().any(|b| b.contains("You paused sleep")));
     }
 
     #[test]
@@ -12692,7 +7534,7 @@ mod tests {
         assert_eq!(d.operational_mode, OperationalMode::GuardOff);
         assert_eq!(d.intent.code(), "GuardOff");
         assert_eq!(state.countdown_secs, cfg.idle_threshold_secs);
-        assert!(d.blocker_banner_text.contains("watchdog is off"));
+        assert!(!d.trigger_sleep && !d.hold_os_wake_lock && !d.stage1_display_off_allowed);
     }
 
     #[test]
@@ -12709,7 +7551,8 @@ mod tests {
 
         let d = eval_app(&cfg, &metrics, &mut state);
         assert!(d.woke_from_sleep_reset);
-        assert_eq!(state.countdown_secs, cfg.idle_threshold_secs);
+        // The time since the last input already counts.
+        assert!(state.countdown_secs >= cfg.idle_threshold_secs - 1);
         assert_eq!(state.pc_spike_sustained_counter, 0);
     }
 
@@ -12822,6 +7665,7 @@ mod tests {
                 duration_secs: 300,
                 primary_blocker: "Agent CPU (node 4.5%)".to_string(),
                 all_blockers: vec!["Agent CPU (node 4.5%)".to_string()],
+                programs: Vec::new(),
             },
             BlockRecord {
                 start_epoch_secs: 1400,
@@ -12829,6 +7673,7 @@ mod tests {
                 duration_secs: 100,
                 primary_blocker: "Active Download (idman)".to_string(),
                 all_blockers: vec!["Active Download (idman)".to_string()],
+                programs: Vec::new(),
             },
             BlockRecord {
                 start_epoch_secs: 1600,
@@ -12836,6 +7681,7 @@ mod tests {
                 duration_secs: 200,
                 primary_blocker: "Agent CPU (node 4.5%)".to_string(),
                 all_blockers: vec!["Agent CPU (node 4.5%)".to_string()],
+                programs: Vec::new(),
             },
         ];
 
@@ -12866,6 +7712,7 @@ mod tests {
             duration_secs: 60,
             primary_blocker: "Whole-PC CPU (45%)".to_string(),
             all_blockers: vec!["Whole-PC CPU (45%)".to_string(), "Network".to_string()],
+            programs: Vec::new(),
         }];
         let csv = export_block_history_csv(&history);
         assert!(csv.contains("Start_Epoch,End_Epoch"));
@@ -12915,6 +7762,25 @@ mod tests {
         PowerMode::Balanced.apply_to_config(&mut cfg);
         assert_eq!(cfg.active_mode, PowerMode::Balanced);
         assert_eq!(cfg.idle_threshold_secs, 180);
+    }
+
+    #[test]
+    fn choosing_a_profile_turns_the_guard_on_again() {
+        let mut s = SharedState::new(AppConfig::default());
+        s.set_operational_mode(OperationalMode::BestPerformance, None);
+        s.apply_profile(PowerMode::Balanced);
+        assert_eq!(s.operational_mode, OperationalMode::SmartGuard);
+        assert_eq!(s.config.active_mode, PowerMode::Balanced);
+        assert_eq!(s.config.idle_threshold_secs, 180);
+        assert_eq!(s.config.monitor_timeout_mins, 2);
+    }
+
+    #[test]
+    fn time_zones_are_read() {
+        assert_eq!(parse_zone("+0530\n"), Some(19_800));
+        assert_eq!(parse_zone("-0330"), Some(-12_600));
+        assert_eq!(parse_zone("UTC"), None);
+        assert_eq!(local_offset_secs() % 900, 0);
     }
 
     #[test]
@@ -12974,19 +7840,23 @@ mod tests {
         // On AC power -> not idle enough (needs 180s)
         metrics.on_battery = false;
         let d_ac = eval_app(&cfg, &metrics, &mut state);
-        assert!(!d_ac.all_conditions_pass);
+        assert!(!d_ac.cond1_idle.is_passing);
+        assert_eq!(d_ac.countdown_max, 180);
 
         // On Battery -> 70s passes the 60s battery threshold!
         metrics.on_battery = true;
         metrics.battery_pct = Some(80);
         let d_batt = eval_app(&cfg, &metrics, &mut state);
-        assert!(d_batt.all_conditions_pass);
+        assert!(d_batt.cond1_idle.is_passing);
+        assert_eq!(d_batt.countdown_max, 60);
 
         // Critical low battery: 10% <= 15% -> forces emergency sleep
         metrics.battery_pct = Some(10);
         let d_crit = eval_app(&cfg, &metrics, &mut state);
         assert!(d_crit.trigger_sleep);
-        assert!(d_crit.blocker_banner_text.contains("CRITICAL BATTERY"));
+        assert!(d_crit
+            .blocker_banner_text
+            .contains("Battery is almost empty"));
     }
 
     #[test]
@@ -13006,7 +7876,7 @@ mod tests {
         assert!(d
             .blockers
             .iter()
-            .any(|b| b.contains("Scheduled Stay-Awake")));
+            .any(|b| b.contains("You asked to keep the PC awake")));
 
         // Stay awake expired (past timestamp: 900 <= now: 1000)
         metrics.stay_awake_until = Some(900);

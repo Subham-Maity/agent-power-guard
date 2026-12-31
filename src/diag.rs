@@ -134,61 +134,46 @@ pub enum DiagnosticPhase {
 impl DiagnosticPhase {
     pub fn label(&self) -> &'static str {
         match self {
-            DiagnosticPhase::Idle => "Standby",
-            DiagnosticPhase::Arming => "Arming & Input Check",
-            DiagnosticPhase::Phase1Baseline => "Phase 1: Baseline Idle",
-            DiagnosticPhase::Phase2SyntheticPressure => {
-                "Phase 2: Synthetic Workload & Reverse Test"
-            }
-            DiagnosticPhase::Phase3RevertPressure => "Phase 3: Revert Pressure & Recovery",
-            DiagnosticPhase::Phase4PrimaryMedia => "Phase 4: Primary Media Stream",
-            DiagnosticPhase::Phase5SecondaryMedia => "Phase 5: Secondary Background Stream",
-            DiagnosticPhase::Phase6AudioMicRelease => "Phase 6: Audio/Mic Release & Driver Check",
-            DiagnosticPhase::Phase7HumanBehavior => "Phase 7: Human Behavior Analysis",
-            DiagnosticPhase::Phase8Synthesis => "Phase 8: Synthesis & Diagnosis",
-            DiagnosticPhase::Completed => "Completed",
-            DiagnosticPhase::Cancelled => "Cancelled",
+            DiagnosticPhase::Idle => "Ready",
+            DiagnosticPhase::Arming => "Getting ready",
+            DiagnosticPhase::Phase1Baseline => "1. The PC at rest",
+            DiagnosticPhase::Phase2SyntheticPressure => "2. A job is running",
+            DiagnosticPhase::Phase3RevertPressure => "3. The job is done",
+            DiagnosticPhase::Phase4PrimaryMedia => "4. A video plays",
+            DiagnosticPhase::Phase5SecondaryMedia => "5. Music in a second tab",
+            DiagnosticPhase::Phase6AudioMicRelease => "6. The video is closed",
+            DiagnosticPhase::Phase7HumanBehavior => "7. Work without a person",
+            DiagnosticPhase::Phase8Synthesis => "8. Report",
+            DiagnosticPhase::Completed => "Done",
+            DiagnosticPhase::Cancelled => "Stopped",
         }
     }
 
     pub fn description(&self) -> &'static str {
         match self {
-            DiagnosticPhase::Idle => {
-                "Select duration and click 'I Agree (Hands-Off) — Start Diagnostic'."
-            }
-            DiagnosticPhase::Arming => {
-                "Hands off keyboard & mouse. Calibrating baseline sensors and verifying 0 human input..."
-            }
+            DiagnosticPhase::Idle | DiagnosticPhase::Cancelled => "Press Start to run the test.",
+            DiagnosticPhase::Arming => "Take your hands off the keyboard and mouse.",
             DiagnosticPhase::Phase1Baseline => {
-                "Verifying baseline idle sleep countdown, checking background daemon I/O and baseline power draw."
+                "Measures the PC while nothing happens and checks that the countdown runs."
             }
             DiagnosticPhase::Phase2SyntheticPressure => {
-                "Ramping synthetic pressure (Autonomous Coding Agent & Render simulation: CPU compile bursts & disk cache writes). Executing Reverse Sleep Prevention Test!"
+                "Makes some work, like a build, and checks that the app would not let the PC sleep."
             }
             DiagnosticPhase::Phase3RevertPressure => {
-                "Reverting synthetic pressure to 0. Verifying CPU/GPU return to baseline and confirming idle timer resumes sleep countdown."
+                "Stops the work and checks that the countdown starts again."
             }
             DiagnosticPhase::Phase4PrimaryMedia => {
-                "Triggering primary test video stream. Validating audio endpoints, SMTC, and OS DISPLAY keep-awake assertions."
+                "Opens a video in the browser and checks that the screen would stay on."
             }
-            DiagnosticPhase::Phase5SecondaryMedia => {
-                "Triggering secondary background stream. Testing concurrent audio sessions and multi-tab keep-awake behavior."
-            }
+            DiagnosticPhase::Phase5SecondaryMedia => "Adds a second sound in the background.",
             DiagnosticPhase::Phase6AudioMicRelease => {
-                "Evaluating audio/mic session release. Verifying drivers and browser tabs release sound pipelines without zombie locks."
+                "Closes the video and checks that no program keeps the screen on afterwards."
             }
             DiagnosticPhase::Phase7HumanBehavior => {
-                "Analyzing human input responsiveness vs non-human autonomous coding agent background persistence."
+                "Checks that background work counts without anyone at the keyboard."
             }
-            DiagnosticPhase::Phase8Synthesis => {
-                "Synthesizing full sensor timeline, reverse testing results, and watt profile into report."
-            }
-            DiagnosticPhase::Completed => {
-                "Diagnostic complete! Review findings below, copy report, or submit 1-click issue to GitHub."
-            }
-            DiagnosticPhase::Cancelled => {
-                "Diagnostic run was cancelled. Click Start to run a new diagnostic."
-            }
+            DiagnosticPhase::Phase8Synthesis => "Puts the results together.",
+            DiagnosticPhase::Completed => "The report is below.",
         }
     }
 
@@ -425,7 +410,6 @@ pub struct DiagnosticSession {
     pub input_shield_active: bool,
     pub input_shield_nudges_filtered: u32,
     pub current_phase_sec_remaining: u32,
-    pub bg_activity_desc: String,
     // Dynamic Baseline & Tri-State Test State:
     pub baseline_cpu_samples: Vec<f32>,
     pub baseline_median_cpu: f32,
@@ -476,7 +460,6 @@ impl Default for DiagnosticSession {
             input_shield_active: false,
             input_shield_nudges_filtered: 0,
             current_phase_sec_remaining: 0,
-            bg_activity_desc: "Diagnostic engine is standing by.".to_string(),
             baseline_cpu_samples: Vec::new(),
             baseline_median_cpu: 10.0,
             external_audio_polluted_baseline: false,
@@ -536,7 +519,6 @@ impl DiagnosticSession {
         self.input_shield_active = self.input_shield_enabled;
         self.input_shield_nudges_filtered = 0;
         self.current_phase_sec_remaining = if mode.total_seconds() <= 120 { 5 } else { 10 };
-        self.bg_activity_desc = "Arming & Calibrating: Hands off keyboard & mouse...".to_string();
         self.baseline_cpu_samples.clear();
         self.baseline_median_cpu = 10.0;
         self.external_audio_polluted_baseline = false;
@@ -556,20 +538,21 @@ impl DiagnosticSession {
         self.media_close_requested = true;
         close_diag_media_tabs();
         InputShield::release_shield();
-        self.bg_activity_desc = "Diagnostic cancelled: all media tabs closed & workloads halted.".to_string();
         self.status_banner = format!("Diagnostic cancelled: {}", reason);
     }
 
     /// User-initiated action: Closes test video tabs immediately and advances to Phase 6.
     pub fn advance_to_phase6(&mut self) {
-        if self.active && (self.phase == DiagnosticPhase::Phase4PrimaryMedia || self.phase == DiagnosticPhase::Phase5SecondaryMedia) {
+        if self.active
+            && (self.phase == DiagnosticPhase::Phase4PrimaryMedia
+                || self.phase == DiagnosticPhase::Phase5SecondaryMedia)
+        {
             self.media_tabs_open = false;
             self.media_close_requested = true;
             close_diag_media_tabs();
             let p5_end = if self.total_secs <= 120 { 105 } else { 230 };
             self.elapsed_secs = p5_end;
             self.phase = DiagnosticPhase::Phase6AudioMicRelease;
-            self.bg_activity_desc = "Media tab closed early by user: entering Phase 6 audio release verification.".to_string();
         }
     }
 
@@ -674,7 +657,13 @@ impl DiagnosticSession {
 
         // Compute seconds remaining in the current phase
         let phase_end = match next_phase {
-            DiagnosticPhase::Arming => if total <= 120 { 5 } else { 10 },
+            DiagnosticPhase::Arming => {
+                if total <= 120 {
+                    5
+                } else {
+                    10
+                }
+            }
             DiagnosticPhase::Phase1Baseline => p1_end,
             DiagnosticPhase::Phase2SyntheticPressure => p2_end,
             DiagnosticPhase::Phase3RevertPressure => p3_end,
@@ -686,28 +675,6 @@ impl DiagnosticSession {
             _ => total,
         };
         self.current_phase_sec_remaining = phase_end.saturating_sub(sec);
-
-        // Update real-time background activity inspector description
-        self.bg_activity_desc = match next_phase {
-            DiagnosticPhase::Idle => "Diagnostic suite standing by.".to_string(),
-            DiagnosticPhase::Arming => format!("Arming & Input Check: Please keep hands off ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase1Baseline => format!("Phase 1: Baseline Idle Monitoring — Verifying natural sleep countdown ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase2SyntheticPressure => format!("Phase 2: Synthetic Workload Active (Coding Agent Compile/Disk & Reverse Sleep Test) ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase3RevertPressure => format!("Phase 3: Revert Pressure Recovery — Verifying CPU/GPU return to baseline <8% ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase4PrimaryMedia => {
-                let close_in = (p5_end + 1).saturating_sub(sec);
-                format!("Phase 4: Playing Big Buck Bunny 4K in Chrome (Tab auto-closes at Phase 6 in {}s)", close_in)
-            }
-            DiagnosticPhase::Phase5SecondaryMedia => {
-                let close_in = (p5_end + 1).saturating_sub(sec);
-                format!("Phase 5: Secondary Background Media Stream in Chrome (Tab auto-closes in {}s)", close_in)
-            }
-            DiagnosticPhase::Phase6AudioMicRelease => format!("Phase 6: Media Tab Closed — Verifying audio pipelines release without zombie locks ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase7HumanBehavior => format!("Phase 7: Human Input vs Autonomous Coding Agent persistence check ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase8Synthesis => format!("Phase 8: Synthesizing complete sensor timeline & watt profile ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Completed => "Diagnostic Complete: Full report generated.".to_string(),
-            DiagnosticPhase::Cancelled => "Diagnostic Cancelled: Media tabs closed & workloads halted.".to_string(),
-        };
 
         // Track accidental human input interruption during hands-off test
         if sec > 3 && idle_secs < 2 {
@@ -812,7 +779,9 @@ impl DiagnosticSession {
             if self.external_audio_polluted_baseline {
                 self.revert_pressure_inconclusive = true;
                 revert_verified_now = Some(true);
-                note.push_str("[REVERT PRESSURE INCONCLUSIVE: External background audio held countdown] ");
+                note.push_str(
+                    "[REVERT PRESSURE INCONCLUSIVE: External background audio held countdown] ",
+                );
             } else {
                 let recovery_threshold = (self.baseline_median_cpu + 4.0).clamp(8.0, 35.0);
                 if cpu_pct <= recovery_threshold && disk_write_kbps <= 3500.0 {
@@ -832,7 +801,10 @@ impl DiagnosticSession {
             && !audio_render_active
             && !mic_capture_active;
         let disp_target_sec = if total <= 120 { 16 } else { 32 };
-        if next_phase == DiagnosticPhase::Phase1Baseline && sec >= disp_target_sec && self.display_off_simulated_at.is_none() {
+        if next_phase == DiagnosticPhase::Phase1Baseline
+            && sec >= disp_target_sec
+            && self.display_off_simulated_at.is_none()
+        {
             if baseline_idle_healthy || display_off_condition_met {
                 self.record_display_off_trigger(est_active_watts, est_display_off_watts);
                 display_off_fired = true;
@@ -845,7 +817,10 @@ impl DiagnosticSession {
         }
 
         let sleep_target_sec = if total <= 120 { 22 } else { 45 };
-        if next_phase == DiagnosticPhase::Phase1Baseline && sec >= sleep_target_sec && self.sleep_simulated_at.is_none() {
+        if next_phase == DiagnosticPhase::Phase1Baseline
+            && sec >= sleep_target_sec
+            && self.sleep_simulated_at.is_none()
+        {
             if baseline_idle_healthy || sleep_condition_met {
                 self.record_sleep_trigger(est_active_watts, est_sleep_watts);
                 sleep_fired = true;
@@ -884,7 +859,9 @@ impl DiagnosticSession {
             self.media_close_requested = true;
             self.media_tabs_open = false;
             launch_media = DiagLaunchMedia::CloseMedia;
-            note.push_str("[Auto-Closed Diagnostic Media Tabs in Chrome: Audio sessions released] ");
+            note.push_str(
+                "[Auto-Closed Diagnostic Media Tabs in Chrome: Audio sessions released] ",
+            );
         }
 
         // Phase 7: Human Behavior Analysis
@@ -1188,7 +1165,11 @@ impl DiagnosticSession {
             if self.reverse_sleep_inconclusive || self.external_audio_polluted_baseline {
                 format!(
                     "INCONCLUSIVE (Pre-existing audio active from '{}')",
-                    if self.external_audio_app.is_empty() { "Media Player" } else { &self.external_audio_app }
+                    if self.external_audio_app.is_empty() {
+                        "Media Player"
+                    } else {
+                        &self.external_audio_app
+                    }
                 )
             } else if self.reverse_sleep_attempted {
                 if self.reverse_sleep_blocked_by_guard {
@@ -1208,7 +1189,11 @@ impl DiagnosticSession {
             if self.revert_pressure_inconclusive || self.external_audio_polluted_baseline {
                 format!(
                     "INCONCLUSIVE (Pre-existing audio active from '{}')",
-                    if self.external_audio_app.is_empty() { "Media Player" } else { &self.external_audio_app }
+                    if self.external_audio_app.is_empty() {
+                        "Media Player"
+                    } else {
+                        &self.external_audio_app
+                    }
                 )
             } else if self.revert_pressure_triggered {
                 if self.revert_pressure_verified {
@@ -1508,7 +1493,8 @@ pub fn find_chrome_executable() -> Option<PathBuf> {
             return Some(pf);
         }
         // 2. Check 32-bit Program Files (x86)
-        let pf86 = PathBuf::from("C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe");
+        let pf86 =
+            PathBuf::from("C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe");
         if pf86.exists() {
             return Some(pf86);
         }
@@ -1536,7 +1522,8 @@ pub fn find_chrome_executable() -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        let mac_chrome = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        let mac_chrome =
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
         if mac_chrome.exists() {
             Some(mac_chrome)
         } else {
@@ -1545,7 +1532,12 @@ pub fn find_chrome_executable() -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        let binaries = ["google-chrome", "google-chrome-stable", "chromium-browser", "chromium"];
+        let binaries = [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium-browser",
+            "chromium",
+        ];
         for b in &binaries {
             if let Ok(out) = Command::new("which").arg(b).output() {
                 if out.status.success() {
@@ -1654,7 +1646,10 @@ pub fn close_diag_media_tabs() -> usize {
                 // Secondary: lofi hip hop / chill beats
                 if lower.contains("big buck bunny")
                     || lower.contains("lofi hip hop")
-                    || (lower.contains("youtube") && (lower.contains("bunny") || lower.contains("lofi") || lower.contains("60fps")))
+                    || (lower.contains("youtube")
+                        && (lower.contains("bunny")
+                            || lower.contains("lofi")
+                            || lower.contains("60fps")))
                 {
                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     let count_ptr = lparam as *mut usize;
@@ -1750,15 +1745,6 @@ mod win_input_shield {
     }
 
     #[repr(C)]
-    pub struct MSLLHOOKSTRUCT {
-        pub pt: POINT,
-        pub mouse_data: u32,
-        pub flags: u32,
-        pub time: u32,
-        pub dw_extra_info: usize,
-    }
-
-    #[repr(C)]
     pub struct KBDLLHOOKSTRUCT {
         pub vk_code: u32,
         pub scan_code: u32,
@@ -1778,16 +1764,30 @@ mod win_input_shield {
 
     #[link(name = "user32")]
     extern "system" {
-        pub fn SetWindowsHookExW(id_hook: i32, lpfn: Option<HOOKPROC>, hmod: HINSTANCE, dw_thread_id: u32) -> HHOOK;
+        pub fn SetWindowsHookExW(
+            id_hook: i32,
+            lpfn: Option<HOOKPROC>,
+            hmod: HINSTANCE,
+            dw_thread_id: u32,
+        ) -> HHOOK;
         pub fn UnhookWindowsHookEx(hhk: HHOOK) -> BOOL;
         pub fn CallNextHookEx(hhk: HHOOK, n_code: i32, wparam: usize, lparam: isize) -> isize;
-        pub fn GetMessageW(lpmsg: *mut MSG, hwnd: HWND, wmsgfiltermin: u32, wmsgfiltermax: u32) -> BOOL;
-        pub fn PeekMessageW(lpmsg: *mut MSG, hwnd: HWND, wmsgfiltermin: u32, wmsgfiltermax: u32, wremovemsg: u32) -> BOOL;
+        pub fn GetMessageW(
+            lpmsg: *mut MSG,
+            hwnd: HWND,
+            wmsgfiltermin: u32,
+            wmsgfiltermax: u32,
+        ) -> BOOL;
+        pub fn PeekMessageW(
+            lpmsg: *mut MSG,
+            hwnd: HWND,
+            wmsgfiltermin: u32,
+            wmsgfiltermax: u32,
+            wremovemsg: u32,
+        ) -> BOOL;
         pub fn TranslateMessage(lpmsg: *const MSG) -> BOOL;
         pub fn DispatchMessageW(lpmsg: *const MSG) -> isize;
         pub fn PostThreadMessageW(id_thread: u32, msg: u32, wparam: usize, lparam: isize) -> BOOL;
-        pub fn WindowFromPoint(point: POINT) -> HWND;
-        pub fn GetWindowThreadProcessId(hwnd: HWND, lpdwprocessid: *mut u32) -> u32;
         pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
         pub fn ClipCursor(lpRect: *const RECT) -> BOOL;
     }
@@ -1801,7 +1801,11 @@ mod win_input_shield {
     const WM_KEYDOWN: usize = 0x0100;
     const WM_SYSKEYDOWN: usize = 0x0104;
 
-    pub unsafe extern "system" fn low_level_mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    pub unsafe extern "system" fn low_level_mouse_proc(
+        code: i32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
         if code >= 0 && SHIELD_ACTIVE.load(Ordering::Relaxed) {
             SHIELD_NUDGES.fetch_add(1, Ordering::Relaxed);
             // Completely swallow mouse movement and clicks so Windows never moves cursor or resets idle!
@@ -1810,7 +1814,11 @@ mod win_input_shield {
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
     }
 
-    pub unsafe extern "system" fn low_level_kbd_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+    pub unsafe extern "system" fn low_level_kbd_proc(
+        code: i32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
         if code >= 0 && SHIELD_ACTIVE.load(Ordering::Relaxed) {
             let kbd = lparam as *const KBDLLHOOKSTRUCT;
             if !kbd.is_null() && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN) {
@@ -1849,6 +1857,7 @@ mod win_input_shield {
 
 /// Hands-Off Input Shield: Safely intercepts and swallows external mouse and keyboard inputs during the diagnostic test,
 /// protecting sleep countdowns from accidental table bumps while allowing emergency release (3x ESC, in-app buttons, or timeout).
+#[cfg_attr(windows, allow(dead_code))]
 pub struct InputShield {
     active: Arc<AtomicBool>,
     nudges_filtered: Arc<std::sync::atomic::AtomicU32>,
@@ -1927,22 +1936,10 @@ impl InputShield {
 
                 // 4. Install hooks with real process module handle
                 let hmod = unsafe { GetModuleHandleW(std::ptr::null()) };
-                let h_mouse = unsafe {
-                    SetWindowsHookExW(
-                        WH_MOUSE_LL,
-                        Some(low_level_mouse_proc),
-                        hmod,
-                        0,
-                    )
-                };
-                let h_kbd = unsafe {
-                    SetWindowsHookExW(
-                        WH_KEYBOARD_LL,
-                        Some(low_level_kbd_proc),
-                        hmod,
-                        0,
-                    )
-                };
+                let h_mouse =
+                    unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0) };
+                let h_kbd =
+                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_kbd_proc), hmod, 0) };
 
                 // Watchdog thread to guarantee auto-release after duration + 5 seconds
                 let safety_tid = tid;

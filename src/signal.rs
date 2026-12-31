@@ -156,81 +156,6 @@ impl SignalFilter {
     }
 }
 
-/// Tracks the machine's own GPU idle floor (§5.1) so steady compositor / browser /
-/// idle-resident-model noise (typically 1–12%) does not block sleep forever.
-#[derive(Debug, Clone, Default)]
-pub struct GpuBaselineTracker {
-    util_samples: VecDeque<f32>,
-    power_mw_samples: VecDeque<u32>,
-    cached_util_floor: f32,
-    cached_power_floor_mw: Option<u32>,
-}
-
-impl GpuBaselineTracker {
-    /// Maximum utilization (%) considered plausible for passive desktop idle noise.
-    const MAX_IDLE_CANDIDATE_PCT: f32 = 22.0;
-    const WINDOW_CAP: usize = 120;
-
-    /// Records a sample. When utilization is within passive idle candidates (and optionally
-    /// human is idle or baseline hasn't converged yet), updates the low-percentile floor.
-    pub fn observe(&mut self, gpu_util_pct: f32, power_mw: Option<u32>, user_idle_secs: u32) {
-        let should_learn = gpu_util_pct <= Self::MAX_IDLE_CANDIDATE_PCT
-            && (user_idle_secs >= 5 || self.util_samples.len() < 20);
-        if should_learn {
-            self.util_samples.push_back(gpu_util_pct.clamp(0.0, 100.0));
-            while self.util_samples.len() > Self::WINDOW_CAP {
-                self.util_samples.pop_front();
-            }
-            self.cached_util_floor = low_percentile_f32(&self.util_samples, 0.25);
-
-            if let Some(mw) = power_mw {
-                if mw > 0 {
-                    self.power_mw_samples.push_back(mw);
-                    while self.power_mw_samples.len() > Self::WINDOW_CAP {
-                        self.power_mw_samples.pop_front();
-                    }
-                    self.cached_power_floor_mw =
-                        Some(low_percentile_u32(&self.power_mw_samples, 0.25));
-                }
-            }
-        }
-    }
-
-    pub fn util_floor(&self) -> f32 {
-        self.cached_util_floor
-    }
-
-    pub fn power_floor_mw(&self) -> Option<u32> {
-        self.cached_power_floor_mw
-    }
-
-    /// Computes effective threshold (%) = max(configured_fixed, idle_floor + margin).
-    /// Also checks if NVML board power surged well above learned idle power draw.
-    pub fn is_busy_sample(
-        &self,
-        gpu_util_pct: f32,
-        power_mw: Option<u32>,
-        configured_threshold_pct: f32,
-        margin_pct: f32,
-    ) -> (bool, f32) {
-        let baseline_thresh = self.cached_util_floor + margin_pct.max(2.0);
-        // Only let adaptive baseline raise the threshold up to passive desktop ceiling (~25%),
-        // OR match a higher explicitly configured user threshold.
-        let effective_threshold = baseline_thresh.min(28.0).max(configured_threshold_pct);
-
-        let util_busy = gpu_util_pct >= effective_threshold;
-        let power_busy = match (power_mw, self.cached_power_floor_mw) {
-            // Board power surging >= +18W above idle floor corroborates compute even at moderate util.
-            (Some(mw), Some(floor_mw)) if self.power_mw_samples.len() >= 10 => {
-                mw >= floor_mw.saturating_add(18_000) && gpu_util_pct >= configured_threshold_pct
-            }
-            _ => false,
-        };
-
-        (util_busy || power_busy, effective_threshold)
-    }
-}
-
 /// Acoustic classification of audio capture signal over ~60s (§5.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MicSignalState {
@@ -384,16 +309,6 @@ fn low_percentile_f32(samples: &VecDeque<f32>, q: f32) -> f32 {
     v[idx]
 }
 
-fn low_percentile_u32(samples: &VecDeque<u32>, q: f32) -> u32 {
-    if samples.is_empty() {
-        return 0;
-    }
-    let mut v: Vec<u32> = samples.iter().copied().collect();
-    v.sort_unstable();
-    let idx = ((v.len().saturating_sub(1) as f32) * q.clamp(0.0, 1.0)).round() as usize;
-    v[idx]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,25 +358,6 @@ mod tests {
             f.update(false, cfg);
         }
         assert_eq!(f.state(), SignalState::Quiet);
-    }
-
-    #[test]
-    fn test_gpu_baseline_absorbs_steady_compositor_noise() {
-        let mut tracker = GpuBaselineTracker::default();
-        for i in 0..60 {
-            let steady = 6.0 + ((i % 6) as f32); // 6..11%
-            tracker.observe(steady, Some(15_000), 120);
-            let (busy, _) = tracker.is_busy_sample(steady, Some(15_000), 5.0, 12.0);
-            assert!(
-                !busy,
-                "steady compositor noise {}% at tick {} should not be busy",
-                steady, i
-            );
-        }
-
-        // Now real CUDA workload hits 60% & 120W
-        let (busy, _) = tracker.is_busy_sample(60.0, Some(120_000), 5.0, 12.0);
-        assert!(busy);
     }
 
     #[test]

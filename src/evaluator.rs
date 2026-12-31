@@ -2,37 +2,29 @@
 // Pure Decision Evaluator & Intent-Aware Sleep Engine
 // ============================================================================
 //
-// Verified Assumptions from codebase audit (§1):
-//   A1: Previously, Condition 10 (GPU) fed `all_conditions_pass` directly and bypassed
-//       Condition 7, causing any 1s GPU blip >= 5% to reset the countdown. Fixed by routing
-//       Cond 10 through the §2 rolling duty-cycle filter and §5.1 baseline-relative threshold.
-//   A2: Previously, Cond 4/5/6 evaluated raw 1-second samples while Condition 7 acted only
-//       as a fragile secondary gate. Fixed: Condition 7 is now the unified signal-conditioning
-//       layer governing Conds 2, 3, 4, 5, 6, and 10. Raw 1s blips never reset countdown.
-//   A3: Previously, `pc_spike_sustained_counter` reset to 0 on the very first quiet second.
-//       Replaced with rolling ring buffer + duty-cycle + hysteresis (`SignalFilter`).
-//   A4: Previously, any failing condition reset `countdown_secs` immediately. Now only
-//       filtered `Busy` analog signals or true Digital blockers reset countdown; `Pending` never resets it.
-//   A5: Verified in `check_power_requests`: `powercfg /requests` requires Administrator when run
-//       as `AsInvoker` and previously failed silently as `(false, false)`. Fixed: probe now reports
-//       `ProbeHealth::Unavailable` when unelevated (Cond 9 passes cleanly and shows a UI badge),
-//       parses owners when available, and suppresses stale silent browser requests (>60s).
-//   A6: Verified resume handler: wall-clock jumps >10s previously reset countdown unconditionally to
-//       full `idle_threshold_secs`. Fixed with wake classification (`UserInput`, `ScheduledTimer`,
-//       `UnattendedUnknown`) and a short ~120s unattended-wake return timer.
-//   A7: Open egui window (`glow` 1Hz repaint) generates tiny desktop compositor GPU activity (~1-12%).
-//       Hidden tray mode skips layout/rendering; baseline-relative GPU tracking handles open window idle too.
+// The question asked every second is "is someone here, or is a job running?", not "is the
+// hardware quiet?". The rules:
+//   * The countdown starts at the last key press or mouse move, so "sleep after 3 minutes"
+//     means 3 minutes.
+//   * A running job pauses the countdown. After a short burst it carries on where it was; only
+//     a job that ran for a while restarts it.
+//   * Keeping the PC awake and keeping the screen on are separate. A build needs the PC, not
+//     the screen. A film or a call needs both.
+//   * GPU load is never used. The desktop itself keeps the GPU busy, so it says nothing about
+//     whether anyone needs the PC.
+//   * One-second spikes are filtered (`SignalFilter`) before they count as work.
 
 use std::collections::HashMap;
 
 use crate::intent::{
-    classify_mic_app, is_browser_process, BlockerInfo, MediaPromptAction, MediaSessionSnapshot,
-    MicAppCategory, MicCamSnapshot, OperationalMode, PowerRequestOwner, PowerRequestSnapshot,
-    UserIntent, WakeClassification,
+    classify_mic_app, is_browser_process, is_presentation_app, is_video_app, BlockerInfo,
+    MediaPromptAction, MediaSessionSnapshot, MicAppCategory, MicCamSnapshot, OperationalMode,
+    PowerRequestOwner, PowerRequestSnapshot, UserIntent, WakeClassification,
 };
+use crate::jobs::{friendly_name, RunningJob};
 use crate::signal::{
-    AdaptiveBaselineSuggester, GpuBaselineTracker, MicSignalState, ProbeHealth, SignalFilter,
-    SignalFilterConfig, SignalState, SuggestedThresholds,
+    AdaptiveBaselineSuggester, MicSignalState, SignalFilter, SignalFilterConfig, SignalState,
+    SuggestedThresholds,
 };
 
 /// Plain subset of `AppConfig` needed for pure decision evaluation.
@@ -51,8 +43,6 @@ pub struct EvalConfig {
     pub spike_filter_secs: u32,
     pub monitor_timeout_mins: u32,
     pub respect_display_requests: bool,
-    pub gpu_threshold_pct: f32,
-    pub gpu_baseline_margin_pct: f32,
     pub grace_period_secs: u32,
 
     // Signal filter tuning
@@ -72,7 +62,6 @@ pub struct EvalConfig {
     pub cond7_spike_filter_enabled: bool,
     pub cond8_monitor_timeout_enabled: bool,
     pub cond9_power_requests_enabled: bool,
-    pub cond10_gpu_enabled: bool,
     pub cond11_mic_cam_enabled: bool,
 
     // Quiet hours, scheduling, battery
@@ -119,8 +108,6 @@ impl Default for EvalConfig {
             spike_filter_secs: 15,
             monitor_timeout_mins: 2,
             respect_display_requests: true,
-            gpu_threshold_pct: 5.0,
-            gpu_baseline_margin_pct: 12.0,
             grace_period_secs: 30,
 
             filter_busy_count: 8,
@@ -138,7 +125,6 @@ impl Default for EvalConfig {
             cond7_spike_filter_enabled: true,
             cond8_monitor_timeout_enabled: true,
             cond9_power_requests_enabled: true,
-            cond10_gpu_enabled: true,
             cond11_mic_cam_enabled: true,
 
             in_quiet_hours: false,
@@ -188,7 +174,6 @@ pub struct Metrics {
     pub whole_pc_cpu: f32,
     pub whole_pc_disk_kbps: f32,
     pub whole_pc_net_kbps: f32,
-    pub gpu_util: f32,
     pub mic_active: bool,
     pub cam_active: bool,
     pub mic_cam_app: String,
@@ -205,8 +190,17 @@ pub struct Metrics {
     pub is_laptop: bool,
 
     // Intent-aware enriched probe inputs
-    pub gpu_power_mw: Option<u32>,
-    pub gpu_health: ProbeHealth,
+    /// A known program that is doing work right now (see `jobs.rs`).
+    pub running_job: Option<RunningJob>,
+    /// Name of an agent that reported "started" and has not reported "finished".
+    pub reporting_agent: Option<String>,
+    /// Name of an agent whose session file was written a moment ago.
+    pub agent_session: Option<String>,
+    /// Busiest program, only used to explain a high processor load.
+    pub top_cpu_proc: String,
+    /// The screen is really off (from Windows), or was switched off by us where the system
+    /// cannot tell.
+    pub display_off: bool,
     pub raw_physical_disk_available: bool,
     pub attributed_disk_kbps: Option<f32>,
     pub top_disk_proc: String,
@@ -252,10 +246,22 @@ pub struct EvaluationState {
     pub pc_cpu_filter: SignalFilter,
     pub disk_filter: SignalFilter,
     pub net_filter: SignalFilter,
-    pub gpu_filter: SignalFilter,
 
-    // GPU adaptive idle baseline (§5.1)
-    pub gpu_baseline: GpuBaselineTracker,
+    /// Last value that counted as busy, so the reason shown is the load that caused it and not
+    /// whatever the load happens to be a few seconds later.
+    pub agent_seen: Seen,
+    pub download_seen: Seen,
+    pub cpu_seen: Seen,
+    pub disk_seen: Seen,
+    pub net_seen: Seen,
+
+    // Countdown
+    pub last_idle_secs: u32,
+    pub last_countdown_max: u32,
+    pub job_since_epoch: Option<u64>,
+    /// A lease ended and the user asked for sleep right after it.
+    pub sleep_when_free: bool,
+    pub had_lease: bool,
 
     // Adaptive baseline threshold suggestions (§8)
     pub baseline_suggester: AdaptiveBaselineSuggester,
@@ -271,8 +277,11 @@ pub struct EvaluationState {
     pub media_paused_since_epoch: Option<u64>,
     pub media_sleep_now_session_key: Option<String>,
 
-    // Browser power request suppression (§5.7)
-    pub browser_silent_since_epoch: Option<u64>,
+    /// Per program: since when it has asked for the screen without making a sound.
+    pub silent_display_since: HashMap<String, u64>,
+    /// Since when a media session has claimed to play without making a sound.
+    pub media_silent_since: Option<u64>,
+    pub last_video_epoch: Option<u64>,
 
     // Mic/Cam quiet or unknown observation tracking (§5.4)
     pub mic_held_since_epoch: Option<u64>,
@@ -291,6 +300,33 @@ pub struct EvaluationState {
 
     // Blocker first-seen map for "since when" transparency (§6)
     pub blocker_first_seen: HashMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Seen {
+    pub who: String,
+    pub value: f32,
+}
+
+/// A display request or a "playing" media session with no sound for this long is a leftover.
+const SILENT_SECS: u64 = 60;
+/// A job shorter than this only pauses the countdown.
+const SHORT_JOB_SECS: u64 = 60;
+
+fn format_rate(kbps: f32) -> String {
+    if kbps >= 1024.0 {
+        format!("{:.1} MB/s", kbps / 1024.0)
+    } else {
+        format!("{:.0} KB/s", kbps)
+    }
+}
+
+pub fn format_wait(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{}s", secs),
+        60..=3599 => format!("{}m", secs.div_ceil(60)),
+        _ => format!("{}h {}m", secs / 3600, (secs % 3600) / 60),
+    }
 }
 
 impl EvaluationState {
@@ -331,7 +367,14 @@ pub struct Decision {
     pub trigger_grace_banner: bool,
     pub stage1_display_off_allowed: bool,
     pub defer_display_off_for_monitor_audio: bool,
+    /// Ask the system not to sleep on its own.
     pub hold_os_wake_lock: bool,
+    /// Ask the system to keep the screen on as well.
+    pub hold_display_on: bool,
+    /// Someone used the keyboard or mouse moments ago.
+    pub human_present: bool,
+    /// The countdown would have ended by now if nothing was running.
+    pub would_have_slept: bool,
     pub best_performance_expired: bool,
     pub log_monitor_off_duration: Option<u64>,
     pub woke_from_sleep_reset: bool,
@@ -347,11 +390,9 @@ pub struct Decision {
     // Zombie lease alert (§5.6)
     pub trigger_zombie_lease_alert: Option<(String, u64)>,
 
-    // Cond 9 & 10 enriched metadata
+    // Display requests
     pub active_power_owners: Vec<PowerRequestOwner>,
     pub suppressed_browser_request: Option<String>,
-    pub gpu_effective_threshold_pct: f32,
-    pub gpu_idle_floor_pct: f32,
 
     // Adaptive suggestion (§8)
     pub suggested_thresholds: Option<SuggestedThresholds>,
@@ -365,7 +406,6 @@ pub struct Decision {
     pub cond7_spike_filter: ConditionStatus,
     pub cond8_monitor_timeout: ConditionStatus,
     pub cond9_power_requests: ConditionStatus,
-    pub cond10_gpu: ConditionStatus,
     pub cond11_mic_cam: ConditionStatus,
 }
 
@@ -419,14 +459,18 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     }
 
     // 1. Check Wall-Clock Wakeup & Classify Wake Source (§5.9)
-    if state.last_wall_clock_secs > 0 && metrics.now_epoch_secs > state.last_wall_clock_secs + 10 {
+    let prev_wall = state.last_wall_clock_secs;
+    if prev_wall > 0 && metrics.now_epoch_secs > prev_wall + 10 {
+        // The screen was off until the PC slept. Sleep itself is recorded separately.
+        if let Some(start) = state.monitor_standby_start_epoch_secs.take() {
+            log_monitor_off_duration = Some(prev_wall.saturating_sub(start)).filter(|d| *d > 10);
+        }
         woke_from_sleep_reset = true;
         state.agent_filter.reset();
         state.download_filter.reset();
         state.pc_cpu_filter.reset();
         state.disk_filter.reset();
         state.net_filter.reset();
-        state.gpu_filter.reset();
         state.pc_spike_sustained_counter = 0;
 
         let cls = metrics.wake_classification.unwrap_or_else(|| {
@@ -452,7 +496,16 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
                 state.countdown_secs = effective_idle_threshold;
             }
         }
+        state.job_since_epoch = None;
     }
+    let elapsed = if woke_from_sleep_reset || prev_wall == 0 {
+        1
+    } else {
+        metrics
+            .now_epoch_secs
+            .saturating_sub(prev_wall)
+            .clamp(1, 10) as u32
+    };
     state.last_wall_clock_secs = metrics.now_epoch_secs;
 
     // If user subsequently touches keyboard/mouse after an unattended wake, switch back to normal countdown
@@ -470,10 +523,23 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         effective_idle_threshold
     };
 
-    // Update GPU baseline and adaptive baseline suggester
-    state
-        .gpu_baseline
-        .observe(metrics.gpu_util, metrics.gpu_power_mw, metrics.idle_secs);
+    // Any input since the last tick starts the countdown again.
+    let fresh_input = metrics.idle_secs < state.last_idle_secs || metrics.idle_secs < 2;
+    state.last_idle_secs = metrics.idle_secs;
+    if fresh_input && config.cond1_idle_enabled && !state.unattended_wake_active {
+        state.countdown_secs = countdown_max;
+        state.sleep_when_free = false;
+    }
+    if state.last_countdown_max > 0 && countdown_max != state.last_countdown_max {
+        // The profile changed: keep the time that already passed.
+        let passed = state
+            .last_countdown_max
+            .saturating_sub(state.countdown_secs);
+        state.countdown_secs = countdown_max.saturating_sub(passed);
+    }
+    state.last_countdown_max = countdown_max;
+    state.countdown_secs = state.countdown_secs.min(countdown_max);
+
     let effective_disk_kbps = metrics.effective_disk_kbps();
     let effective_net_kbps = metrics.effective_net_kbps();
     state.baseline_suggester.observe_idle(
@@ -512,7 +578,6 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     let mut meeting_app_name = String::new();
     let mut is_active_work = false;
     let mut active_work_labels: Vec<String> = Vec::new();
-    let mut is_human_active = false;
     let mut is_explicit_hold = false;
     let mut explicit_hold_reason = String::new();
 
@@ -534,15 +599,15 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         if metrics.now_epoch_secs < until {
             let rem = until - metrics.now_epoch_secs;
             is_explicit_hold = true;
-            explicit_hold_reason = format!("Scheduled Stay-Awake ({}s)", rem);
+            explicit_hold_reason = format!("kept awake for {}", format_wait(rem));
             raw_blockers.push(PendingBlocker::new(
                 0,
-                "Scheduled Stay-Awake",
-                "User Schedule",
-                &format!("{}s left", rem),
+                "Keep awake",
+                "You",
+                &format!("{} left", format_wait(rem)),
                 None,
                 None,
-                format!("Scheduled Stay-Awake ({}s remaining)", rem),
+                "You asked to keep the PC awake".to_string(),
             ));
         }
     }
@@ -573,43 +638,64 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         },
         probe_unavailable: None,
     };
-    if config.cond1_idle_enabled && !cond1_pass {
-        is_human_active = true;
+    // "Using the PC" is a much shorter time than "sleep after": the screen may go off and the
+    // countdown may show long before the PC sleeps.
+    let presence_secs = (effective_idle_threshold / 3).clamp(5, 60);
+    let is_human_active = config.cond1_idle_enabled
+        && if state.unattended_wake_active {
+            !cond1_pass
+        } else {
+            metrics.idle_secs < presence_secs
+        };
+    if is_human_active {
         raw_blockers.push(PendingBlocker::new(
             1,
-            "Human Idle",
-            "Mouse / Keyboard",
-            &format!("{}s < {}s", metrics.idle_secs, effective_idle_threshold),
+            "In use",
+            "You",
+            &format!("last input {}s ago", metrics.idle_secs),
             None,
             None,
-            format!(
-                "Human Idle ({}s < {}s)",
-                metrics.idle_secs, effective_idle_threshold
-            ),
+            "You're using the PC".to_string(),
         ));
     }
 
-    // Condition 2: Watched Agent CPU (Analog -> fast_cfg)
-    let cond2_raw_exceeded = metrics.max_agent_cpu >= effective_agent_cpu_threshold;
-    let cond2_state = state.agent_filter.update(cond2_raw_exceeded, fast_cfg);
-    let cond2_pass = !cond2_state.is_blocking();
+    // Condition 2: a known job is running
+    let cpu_busy = metrics.max_agent_cpu >= effective_agent_cpu_threshold;
+    if let Some(job) = &metrics.running_job {
+        state.agent_seen = Seen {
+            who: job.process.clone(),
+            value: job.cpu_pct,
+        };
+    } else if cpu_busy {
+        state.agent_seen = Seen {
+            who: metrics.max_agent_proc.clone(),
+            value: metrics.max_agent_cpu,
+        };
+    }
+    let cond2_state = state
+        .agent_filter
+        .update(cpu_busy || metrics.running_job.is_some(), fast_cfg);
+    let agent_label = metrics
+        .reporting_agent
+        .clone()
+        .or_else(|| metrics.agent_session.clone());
+    let cond2_pass = !cond2_state.is_blocking() && agent_label.is_none();
+    let job_label = friendly_name(&state.agent_seen.who);
+    let cond2_text = match (&agent_label, cond2_state.is_blocking()) {
+        (Some(agent), _) => format!("{} is working", agent),
+        (None, true) => format!(
+            "{} is working ({:.1}% CPU)",
+            job_label, state.agent_seen.value
+        ),
+        (None, false) => "No job running".to_string(),
+    };
     let cond2_agent_cpu = ConditionStatus {
         enabled: config.cond2_agent_cpu_enabled,
         is_passing: cond2_pass,
-        value_text: format!(
-            "{:.1}% ({}) [{}/{} {}]",
-            metrics.max_agent_cpu,
-            metrics.max_agent_proc,
-            state.agent_filter.above_count(),
-            state.agent_filter.window_len(),
-            cond2_state.label()
-        ),
-        threshold_text: format!("< {:.1}%", effective_agent_cpu_threshold),
+        value_text: cond2_text.clone(),
+        threshold_text: format!("{:.1}% CPU", effective_agent_cpu_threshold),
         blocker_detail: if !cond2_pass && config.cond2_agent_cpu_enabled {
-            Some(format!(
-                "Agent CPU ({} at {:.1}% >= {:.1}%)",
-                metrics.max_agent_proc, metrics.max_agent_cpu, effective_agent_cpu_threshold
-            ))
+            Some(cond2_text.clone())
         } else {
             None
         },
@@ -617,28 +703,34 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     };
     if config.cond2_agent_cpu_enabled && !cond2_pass {
         is_active_work = true;
-        let who = if metrics.max_agent_proc.is_empty() || metrics.max_agent_proc == "None" {
-            "Agent Worker".to_string()
-        } else {
-            metrics.max_agent_proc.clone()
+        let (who, value, ignore) = match agent_label {
+            Some(agent) => (agent, "session active".to_string(), None),
+            None => (
+                job_label,
+                format!("{:.1}% CPU", state.agent_seen.value),
+                Some(state.agent_seen.who.clone()),
+            ),
         };
         active_work_labels.push(who.clone());
         raw_blockers.push(PendingBlocker::new(
             2,
-            "Agent CPU",
+            "Job running",
             &who,
-            &format!("{:.1}%", metrics.max_agent_cpu),
-            Some(who.clone()),
-            Some("process".to_string()),
-            format!(
-                "Agent CPU ({} at {:.1}% >= {:.1}%)",
-                who, metrics.max_agent_cpu, effective_agent_cpu_threshold
-            ),
+            &value,
+            ignore.clone(),
+            ignore.map(|_| "process".to_string()),
+            cond2_text,
         ));
     }
 
     // Condition 3: Active Downloads (Analog -> fast_cfg)
     let cond3_raw_exceeded = metrics.max_dl_kbps >= config.download_threshold_kbps;
+    if cond3_raw_exceeded {
+        state.download_seen = Seen {
+            who: metrics.max_dl_proc.clone(),
+            value: metrics.max_dl_kbps,
+        };
+    }
     let cond3_state = state.download_filter.update(cond3_raw_exceeded, fast_cfg);
     let cond3_pass = !cond3_state.is_blocking();
     let cond3_download = ConditionStatus {
@@ -664,30 +756,29 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     };
     if config.cond3_download_enabled && !cond3_pass {
         is_active_work = true;
-        let who = if metrics.max_dl_proc.is_empty() || metrics.max_dl_proc == "None" {
-            "Downloader".to_string()
-        } else {
-            metrics.max_dl_proc.clone()
-        };
+        let who = friendly_name(&state.download_seen.who);
+        let rate = format_rate(state.download_seen.value);
         active_work_labels.push(who.clone());
         raw_blockers.push(PendingBlocker::new(
             3,
-            "Active Download",
+            "Download",
             &who,
-            &format!("{:.0} KB/s", metrics.max_dl_kbps),
-            Some(who.clone()),
+            &rate,
+            Some(state.download_seen.who.clone()),
             Some("process".to_string()),
-            format!(
-                "Active Download ({} at {:.0} KB/s)",
-                who, metrics.max_dl_kbps
-            ),
+            format!("{} is downloading ({})", who, rate),
         ));
     }
 
     // Condition 4: Whole-PC CPU (Analog -> std_cfg)
-    let cond4_state = state
-        .pc_cpu_filter
-        .update(metrics.whole_pc_cpu >= config.pc_cpu_threshold, std_cfg);
+    let cond4_raw = metrics.whole_pc_cpu >= config.pc_cpu_threshold;
+    if cond4_raw {
+        state.cpu_seen = Seen {
+            who: metrics.top_cpu_proc.clone(),
+            value: metrics.whole_pc_cpu,
+        };
+    }
+    let cond4_state = state.pc_cpu_filter.update(cond4_raw, std_cfg);
     let cond4_pass = !cond4_state.is_blocking();
     let cond4_pc_cpu = ConditionStatus {
         enabled: config.cond4_pc_cpu_enabled,
@@ -709,23 +800,37 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     };
     if config.cond4_pc_cpu_enabled && !cond4_pass {
         is_active_work = true;
-        active_work_labels.push("PC CPU".to_string());
+        let named = !state.cpu_seen.who.is_empty() && state.cpu_seen.who != "None";
+        let who = if named {
+            friendly_name(&state.cpu_seen.who)
+        } else {
+            "Processor".to_string()
+        };
+        active_work_labels.push(who.clone());
         raw_blockers.push(PendingBlocker::new(
             4,
-            "Whole-PC CPU",
-            "System CPU",
-            &format!("{:.1}%", metrics.whole_pc_cpu),
-            None,
-            None,
-            format!("Whole-PC CPU ({:.1}%)", metrics.whole_pc_cpu),
+            "Processor busy",
+            &who,
+            &format!("{:.0}% CPU", state.cpu_seen.value),
+            named.then(|| state.cpu_seen.who.clone()),
+            named.then(|| "process".to_string()),
+            if named {
+                format!("The processor is busy, mostly {}", who)
+            } else {
+                "The processor is busy".to_string()
+            },
         ));
     }
 
     // Condition 5: Attributed Disk I/O (Physical-Disk-Bounded + Signal Filter, §5.2)
-    let cond5_state = state.disk_filter.update(
-        effective_disk_kbps >= config.pc_disk_threshold_kbps,
-        std_cfg,
-    );
+    let cond5_raw = effective_disk_kbps >= config.pc_disk_threshold_kbps;
+    if cond5_raw {
+        state.disk_seen = Seen {
+            who: metrics.top_disk_proc.clone(),
+            value: effective_disk_kbps,
+        };
+    }
+    let cond5_state = state.disk_filter.update(cond5_raw, std_cfg);
     let cond5_pass = !cond5_state.is_blocking();
     let has_top_disk_proc = !metrics.top_disk_proc.is_empty() && metrics.top_disk_proc != "None";
     let disk_who = if has_top_disk_proc {
@@ -733,15 +838,8 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     } else {
         "Physical Disk".to_string()
     };
-    let format_kbps = |kbps: f32| -> String {
-        if kbps >= 1024.0 {
-            format!("{:.1} MB/s", kbps / 1024.0)
-        } else {
-            format!("{:.0} KB/s", kbps)
-        }
-    };
-    let disk_rate_str = format_kbps(effective_disk_kbps);
-    let top_proc_rate_str = format_kbps(metrics.top_disk_kbps);
+    let disk_rate_str = format_rate(effective_disk_kbps);
+    let top_proc_rate_str = format_rate(metrics.top_disk_kbps);
     let blocker_value_str = if has_top_disk_proc && metrics.top_disk_kbps > 0.0 {
         format!("{} (Disk {})", top_proc_rate_str, disk_rate_str)
     } else {
@@ -779,27 +877,31 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     };
     if config.cond5_pc_disk_enabled && !cond5_pass {
         is_active_work = true;
-        active_work_labels.push(format!("Disk: {}", disk_who));
-        let ignore_target = if has_top_disk_proc {
-            Some(metrics.top_disk_proc.clone())
+        let named = !state.disk_seen.who.is_empty() && state.disk_seen.who != "None";
+        let who = if named {
+            friendly_name(&state.disk_seen.who)
         } else {
-            None
+            "A program".to_string()
         };
+        let rate = format_rate(state.disk_seen.value);
+        active_work_labels.push(who.clone());
         raw_blockers.push(PendingBlocker::new(
             5,
-            "Disk I/O",
-            &disk_who,
-            &blocker_value_str,
-            ignore_target,
-            Some("disk_noise".to_string()),
-            format!("Blocked by disk I/O: {} {}", disk_who, blocker_value_str),
+            "Disk busy",
+            &who,
+            &rate,
+            named.then(|| state.disk_seen.who.clone()),
+            named.then(|| "disk_noise".to_string()),
+            format!("{} is reading or writing files ({})", who, rate),
         ));
     }
 
     // Condition 6: Default-Route Network I/O (Analog -> std_cfg, §5.2)
-    let cond6_state = state
-        .net_filter
-        .update(effective_net_kbps >= config.pc_net_threshold_kbps, std_cfg);
+    let cond6_raw = effective_net_kbps >= config.pc_net_threshold_kbps;
+    if cond6_raw {
+        state.net_seen.value = effective_net_kbps;
+    }
+    let cond6_state = state.net_filter.update(cond6_raw, std_cfg);
     let cond6_pass = !cond6_state.is_blocking();
     let cond6_pc_net = ConditionStatus {
         enabled: config.cond6_pc_net_enabled,
@@ -823,75 +925,15 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         active_work_labels.push("Network".to_string());
         raw_blockers.push(PendingBlocker::new(
             6,
-            "Network I/O",
-            "Default-Route NIC",
-            &format!("{:.0} KB/s", effective_net_kbps),
+            "Network busy",
+            "Network",
+            &format_rate(state.net_seen.value),
             None,
             None,
-            format!("Whole-PC Network ({:.0} KB/s)", effective_net_kbps),
-        ));
-    }
-
-    // Condition 10: Watched GPU % (Baseline-Relative + NVML Power Draw + Filter, §5.1)
-    let (gpu_busy_sample, gpu_eff_thresh) = state.gpu_baseline.is_busy_sample(
-        metrics.gpu_util,
-        metrics.gpu_power_mw,
-        config.gpu_threshold_pct,
-        config.gpu_baseline_margin_pct,
-    );
-    let gpu_unavail = metrics.gpu_health.reason().map(str::to_string);
-    let cond10_state = if gpu_unavail.is_some() {
-        state.gpu_filter.update(false, std_cfg)
-    } else {
-        state.gpu_filter.update(gpu_busy_sample, std_cfg)
-    };
-    let cond10_pass = gpu_unavail.is_some() || !cond10_state.is_blocking();
-    let gpu_power_suffix = match metrics.gpu_power_mw {
-        Some(mw) if mw > 0 => format!(" | {:.0}W", mw as f32 / 1000.0),
-        _ => String::new(),
-    };
-    let cond10_gpu = ConditionStatus {
-        enabled: config.cond10_gpu_enabled,
-        is_passing: cond10_pass,
-        value_text: if let Some(ref reason) = gpu_unavail {
-            format!("Unavailable ({})", reason)
-        } else {
             format!(
-                "{:.1}% (floor {:.1}%{}) [{}/{}]",
-                metrics.gpu_util,
-                state.gpu_baseline.util_floor(),
-                gpu_power_suffix,
-                state.gpu_filter.above_count(),
-                state.gpu_filter.window_len()
-            )
-        },
-        threshold_text: format!(
-            "< {:.1}% (base+{:.0}%)",
-            gpu_eff_thresh, config.gpu_baseline_margin_pct
-        ),
-        blocker_detail: if !cond10_pass && config.cond10_gpu_enabled {
-            Some(format!(
-                "Watched GPU ({:.1}% > {:.1}% floor+{:.0}%)",
-                metrics.gpu_util,
-                state.gpu_baseline.util_floor(),
-                config.gpu_baseline_margin_pct
-            ))
-        } else {
-            None
-        },
-        probe_unavailable: gpu_unavail,
-    };
-    if config.cond10_gpu_enabled && !cond10_pass {
-        is_active_work = true;
-        active_work_labels.push(format!("GPU {:.1}%", metrics.gpu_util));
-        raw_blockers.push(PendingBlocker::new(
-            10,
-            "GPU Compute",
-            "Discrete GPU",
-            &format!("{:.1}%{}", metrics.gpu_util, gpu_power_suffix),
-            None,
-            None,
-            format!("Watched GPU ({:.1}%)", metrics.gpu_util),
+                "Something is using the network ({})",
+                format_rate(state.net_seen.value)
+            ),
         ));
     }
 
@@ -931,13 +973,6 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
             state.net_filter.above_count(),
             state.net_filter.window_len(),
             config.cond6_pc_net_enabled,
-        ),
-        (
-            "GPU",
-            state.gpu_filter.state(),
-            state.gpu_filter.above_count(),
-            state.gpu_filter.window_len(),
-            config.cond10_gpu_enabled,
         ),
     ];
     let any_filtered_busy = filter_summary_items
@@ -996,8 +1031,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         blocker_detail: None,
         probe_unavailable: None,
     };
-    let monitor_timeout_secs = (config.monitor_timeout_mins as u64) * 60;
-    if (metrics.idle_secs as u64) >= monitor_timeout_secs {
+    if metrics.display_off {
         if state.monitor_standby_start_epoch_secs.is_none() {
             state.monitor_standby_start_epoch_secs = Some(metrics.now_epoch_secs);
         }
@@ -1023,7 +1057,8 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         .filter(|o| o.category.eq_ignore_ascii_case("DISPLAY"))
         .filter(|o| {
             let nl = o.name.to_lowercase();
-            !ignored_owners.iter().any(|ig| nl.contains(ig))
+            // Our own request must never be a reason to stay awake.
+            !nl.contains("agent-power-guard") && !ignored_owners.iter().any(|ig| nl.contains(ig))
         })
         .cloned()
         .collect();
@@ -1041,31 +1076,49 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         });
     }
 
-    // Check if ONLY browsers hold DISPLAY requests and they are silent/paused > 60s (§5.7)
-    let all_browsers = !active_power_owners.is_empty()
-        && active_power_owners
+    // Programs often keep their display request after a video or call has ended. It only counts
+    // while the program can be heard, or if it is a player or a slide show (which drop it
+    // themselves on pause).
+    let media_snap = &metrics.media;
+    let can_hear = |owner: &str| -> bool {
+        let stem = crate::jobs::program_stem(owner);
+        media_snap
+            .audible_apps
             .iter()
-            .all(|o| is_browser_process(&o.name));
-    let any_media_audible = metrics.media.browser_audio_active || metrics.media.smtc_playing;
-    let mut suppressed_browser_request = None;
-
-    if all_browsers && !any_media_audible {
-        let start = *state
-            .browser_silent_since_epoch
-            .get_or_insert(metrics.now_epoch_secs);
-        if metrics.now_epoch_secs.saturating_sub(start) >= 60 {
-            suppressed_browser_request = Some(
-                active_power_owners
-                    .iter()
-                    .map(|o| o.name.clone())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-            active_power_owners.clear();
+            .any(|a| crate::jobs::program_stem(a) == stem)
+            || (is_browser_process(owner) && media_snap.browser_audio_active)
+            // No per-program sound information on this system.
+            || (media_snap.render_active
+                && media_snap.audible_apps.is_empty()
+                && !media_snap.browser_audio_active)
+    };
+    let mut suppressed: Vec<String> = Vec::new();
+    let mut still_silent: HashMap<String, u64> = HashMap::new();
+    active_power_owners.retain(|o| {
+        // Without any sound information the request itself is all there is to go by.
+        let trusted = !media_snap.health.is_available()
+            || is_presentation_app(&o.name)
+            || (is_video_app(&o.name) && !is_browser_process(&o.name))
+            || o.name == "Media/Display Lock";
+        if trusted || can_hear(&o.name) {
+            return true;
         }
-    } else {
-        state.browser_silent_since_epoch = None;
-    }
+        let since = state
+            .silent_display_since
+            .get(&o.name)
+            .copied()
+            .unwrap_or(metrics.now_epoch_secs);
+        still_silent.insert(o.name.clone(), since);
+        if metrics.now_epoch_secs.saturating_sub(since) >= SILENT_SECS {
+            suppressed.push(friendly_name(&o.name));
+            false
+        } else {
+            true
+        }
+    });
+    state.silent_display_since = still_silent;
+    suppressed.dedup();
+    let suppressed_browser_request = (!suppressed.is_empty()).then(|| suppressed.join(", "));
 
     let power_req_unavail = metrics.power_requests.health.reason().map(str::to_string);
     let cond9_effective_active = config.cond9_power_requests_enabled
@@ -1080,7 +1133,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         value_text: if let Some(ref reason) = power_req_unavail {
             format!("Unavailable ({})", reason)
         } else if let Some(ref sup) = suppressed_browser_request {
-            format!("Ignored stale browser ({} paused >60s)", sup)
+            format!("Ignored: {} (no sound)", sup)
         } else if !active_power_owners.is_empty() {
             let names: Vec<&str> = active_power_owners
                 .iter()
@@ -1104,18 +1157,19 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     };
 
     if cond9_effective_active {
-        let primary_owner = active_power_owners
+        let owner = active_power_owners
             .first()
             .map(|o| o.name.clone())
-            .unwrap_or_else(|| "Display Lock".to_string());
+            .unwrap_or_default();
+        let who = friendly_name(&owner);
         raw_blockers.push(PendingBlocker::new(
             9,
-            "Power Request",
-            &primary_owner,
-            "DISPLAY lock",
-            Some(primary_owner.clone()),
+            "Video",
+            &who,
+            "keeps the screen on",
+            Some(owner),
             Some("power_owner".to_string()),
-            format!("Power Request (DISPLAY: {})", primary_owner),
+            format!("{} is showing a video", who),
         ));
     }
 
@@ -1259,9 +1313,9 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         raw_blockers.push(PendingBlocker::new(
             11,
             if cond11_is_meeting {
-                "Meeting Live"
+                "Call"
             } else {
-                "Mic / Camera Active"
+                "Recording"
             },
             &display_holder,
             metrics.mic_cam.capture_signal.label(),
@@ -1271,7 +1325,11 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
                 None
             },
             Some("process".to_string()),
-            format!("Mic/Cam In Use ({})", display_holder),
+            if cond11_is_meeting {
+                format!("You're in a call ({})", friendly_name(&display_holder))
+            } else {
+                format!("{} is recording", friendly_name(&display_holder))
+            },
         ));
     }
 
@@ -1286,12 +1344,12 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         meeting_app_name = holder.clone();
         raw_blockers.push(PendingBlocker::new(
             11,
-            "Meeting Live",
+            "Call",
             &holder,
-            "Audio flowing",
+            "sound playing",
             None,
             None,
-            format!("Meeting Audio Active ({})", holder),
+            format!("You're in a call ({})", friendly_name(&holder)),
         ));
     }
 
@@ -1299,6 +1357,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     let mut trigger_zombie_lease_alert = None;
     if let Some(until) = state.agent_lease_until_epoch_secs {
         if metrics.now_epoch_secs < until {
+            state.had_lease = true;
             let rem = until - metrics.now_epoch_secs;
             let reason = if state.agent_lease_reason.is_empty() {
                 "Agent Task".to_string()
@@ -1343,7 +1402,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
                 state.lease_hung_alert_sent = false;
             } else {
                 is_explicit_hold = true;
-                explicit_hold_reason = format!("Lease: {}", reason);
+                explicit_hold_reason = reason.clone();
                 let pid_info = state
                     .agent_lease_pid
                     .map(|p| format!(" [PID {}]", p))
@@ -1352,13 +1411,10 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
                     0,
                     "Agent Lease",
                     &format!("{}{}", reason, pid_info),
-                    &format!("{}s left{}", rem, hung_tag),
+                    &format!("up to {}{}", format_wait(rem), hung_tag),
                     None,
                     None,
-                    format!(
-                        "Agent Lease: \"{}\"{} ({}s remaining)",
-                        reason, pid_info, rem
-                    ),
+                    format!("Working: {}", reason),
                 ));
             }
         } else {
@@ -1367,13 +1423,20 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
             state.agent_lease_pid = None;
             state.lease_idle_since_epoch = None;
             state.lease_hung_alert_sent = false;
+            state.had_lease = false;
             if config.sleep_after_lease {
+                state.sleep_when_free = true;
                 state.countdown_secs = 0;
             }
         }
     } else {
         state.lease_idle_since_epoch = None;
         state.lease_hung_alert_sent = false;
+        // The task was released, or its process ended, before the time limit.
+        if std::mem::take(&mut state.had_lease) && config.sleep_after_lease {
+            state.sleep_when_free = true;
+            state.countdown_secs = 0;
+        }
     }
 
     // Check Postpone
@@ -1381,15 +1444,15 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         if metrics.now_epoch_secs < until {
             let rem = until - metrics.now_epoch_secs;
             is_explicit_hold = true;
-            explicit_hold_reason = format!("Postponed ({}s)", rem);
+            explicit_hold_reason = format!("sleep paused for {}", format_wait(rem));
             raw_blockers.push(PendingBlocker::new(
                 0,
-                "Postponed",
-                "User Action",
-                &format!("{}s left", rem),
+                "Paused",
+                "You",
+                &format!("{} left", format_wait(rem)),
                 None,
                 None,
-                format!("Postponed ({}s remaining)", rem),
+                "You paused sleep".to_string(),
             ));
         } else {
             state.postponed_until_epoch_secs = None;
@@ -1401,12 +1464,20 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     let mut passive_media_locked = false;
     let mut passive_media_sleeping_now = false;
 
-    let stage1_secs = (config.monitor_timeout_mins.max(1)) * 60;
-    let prompt_trigger_secs = config
-        .media_prompt_after_secs
-        .min(stage1_secs.saturating_sub(30).max(30));
+    let prompt_trigger_secs = config.media_prompt_after_secs;
 
-    let media_playing = metrics.media.is_playing_or_audible();
+    // A player can stay "playing" for hours after the sound stopped.
+    let claims_without_sound = metrics.media.smtc_playing && !metrics.media.render_active;
+    let media_stale = if claims_without_sound {
+        let since = *state
+            .media_silent_since
+            .get_or_insert(metrics.now_epoch_secs);
+        metrics.now_epoch_secs.saturating_sub(since) >= SILENT_SECS
+    } else {
+        state.media_silent_since = None;
+        false
+    };
+    let media_playing = metrics.media.is_playing_or_audible() && !media_stale;
     let cur_session_key = if metrics.media.session_key.is_empty() {
         metrics.media.effective_app_name().to_lowercase()
     } else {
@@ -1475,20 +1546,21 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
 
             if !passive_media_sleeping_now {
                 let status_desc = if passive_media_locked {
-                    "Session locked awake"
+                    "until it stops"
                 } else if state.media_prompt_active {
-                    "Awaiting prompt"
+                    "asking you"
                 } else {
-                    "Playback active"
+                    "playing"
                 };
+                let who = friendly_name(metrics.media.effective_app_name());
                 raw_blockers.push(PendingBlocker::new(
                     0,
-                    "Passive Media",
-                    &passive_media_app,
+                    "Playing",
+                    &who,
                     status_desc,
                     None,
                     None,
-                    format!("Passive Media ({})", passive_media_app),
+                    format!("{} is playing", who),
                 ));
             }
         }
@@ -1520,20 +1592,22 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
                 } else {
                     state.media_lock_app.clone()
                 };
+                let who = friendly_name(&passive_media_app);
                 raw_blockers.push(PendingBlocker::new(
                     0,
-                    "Passive Media",
-                    &passive_media_app,
-                    "Pause grace",
+                    "Playing",
+                    &who,
+                    "just paused",
                     None,
                     None,
-                    format!("Passive Media ({}, pause grace)", passive_media_app),
+                    format!("{} was playing", who),
                 ));
             }
         }
     }
 
     // Update blocker_first_seen timestamps for exact "since when" reporting (§6)
+    let job_blocked = raw_blockers.iter().any(|b| b.condition != 1);
     let active_keys: Vec<String> = raw_blockers.iter().map(|b| b.tracking_key()).collect();
     state
         .blocker_first_seen
@@ -1593,24 +1667,39 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     };
 
     // Stage 1 (Display-off) & OS Wake Lock per §3 & §6 & §5.8
-    let is_video_or_browser_media = metrics.media.browser_audio_active
-        || crate::intent::is_video_app(metrics.media.effective_app_name());
-    let defer_display_off_for_media = (config.protect_monitor_audio && (metrics.media.monitor_speaker_active || metrics.is_laptop))
-        || is_video_or_browser_media;
-    let defer_display_off_for_monitor_audio = defer_display_off_for_media
-        && (metrics.media.render_active || metrics.media.smtc_playing);
+    //
+    // Where the system lists display requests, those decide what is a video on screen (music in
+    // a background tab has none). Elsewhere, fall back to what the player is.
+    let requests_known = config.cond9_power_requests_enabled
+        && config.respect_display_requests
+        && metrics.power_requests.health.is_available();
+    let source = metrics.media.effective_app_name();
+    let looks_like_video = !requests_known
+        && media_playing
+        && (metrics.media.browser_audio_active
+            || is_video_app(source)
+            || source == "PulseAudio Stream");
+    if looks_like_video {
+        state.last_video_epoch = Some(metrics.now_epoch_secs);
+    }
+    // A quiet scene must not switch the screen off.
+    let video_on_screen = cond9_effective_active
+        || state
+            .last_video_epoch
+            .is_some_and(|t| metrics.now_epoch_secs.saturating_sub(t) < SILENT_SECS);
 
-    let stage1_display_off_allowed = match mode {
-        OperationalMode::BestPerformance | OperationalMode::GuardOff => false,
-        OperationalMode::SmartGuard => {
-            !is_human_active
-                && !is_meeting_live
-                && !cond9_effective_active
-                && !defer_display_off_for_monitor_audio
-        }
-    };
+    // Sound that comes out of the monitor stops when the monitor turns off.
+    let defer_display_off_for_monitor_audio = video_on_screen
+        || (config.protect_monitor_audio && metrics.media.monitor_speaker_active && media_playing);
+
+    let stage1_display_off_allowed = mode == OperationalMode::SmartGuard
+        && !is_human_active
+        && !is_meeting_live
+        && !defer_display_off_for_monitor_audio;
     let hold_os_wake_lock = mode == OperationalMode::BestPerformance
-        || (mode == OperationalMode::SmartGuard && (!blockers.is_empty() || (media_playing && !passive_media_sleeping_now)));
+        || (mode == OperationalMode::SmartGuard && job_blocked);
+    let hold_display_on = mode == OperationalMode::BestPerformance
+        || (mode == OperationalMode::SmartGuard && (is_meeting_live || video_on_screen));
 
     // Critical Low Battery Override
     let mut critical_battery_sleep = false;
@@ -1622,7 +1711,23 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         }
     }
 
-    // Overall Decision & Countdown (§2.3: Pending NEVER resets countdown!)
+    // Overall decision and countdown
+    if job_blocked {
+        state.job_since_epoch.get_or_insert(metrics.now_epoch_secs);
+    } else if let Some(since) = state.job_since_epoch.take() {
+        if metrics.now_epoch_secs.saturating_sub(since) >= SHORT_JOB_SECS && !state.sleep_when_free
+        {
+            state.countdown_secs = countdown_max;
+        } else {
+            // Carry on where it stopped, but always leave time to react.
+            state.countdown_secs = state
+                .countdown_secs
+                .max(config.grace_period_secs.min(countdown_max));
+        }
+    }
+    let would_have_slept = mode == OperationalMode::SmartGuard
+        && job_blocked
+        && metrics.idle_secs >= effective_idle_threshold;
     let mut trigger_sleep = false;
     let all_conditions_pass;
     let blocker_banner_text;
@@ -1632,7 +1737,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         trigger_sleep = true;
         state.countdown_secs = 0;
         blocker_banner_text = format!(
-            "CRITICAL BATTERY: Machine sleeping to protect data ({}% <= {}%)",
+            "Battery is almost empty ({}%, limit {}%). Sleeping to protect your work",
             metrics.battery_pct.unwrap_or(0),
             config.low_battery_percent_threshold
         );
@@ -1646,18 +1751,27 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         blocker_banner_text = OperationalMode::GuardOff.status_note().to_string();
     } else if blockers.is_empty() {
         all_conditions_pass = true;
-        if state.countdown_secs > 0 {
-            state.countdown_secs -= 1;
+        state.countdown_secs = state.countdown_secs.saturating_sub(elapsed);
+        // The countdown and the idle time both start at the last input. If they disagree, the
+        // user has been away for less time than they asked for.
+        let too_early = config.cond1_idle_enabled
+            && !state.unattended_wake_active
+            && !state.sleep_when_free
+            && metrics.idle_secs + 3 < effective_idle_threshold;
+        if too_early {
+            state.countdown_secs = state
+                .countdown_secs
+                .max(effective_idle_threshold - metrics.idle_secs);
         }
         blocker_banner_text = if state.unattended_wake_active {
             format!(
-                "UNATTENDED WAKE -> Returning to sleep in {}s / {}s",
-                state.countdown_secs, countdown_max
+                "Woke up with nobody here. Sleeping again in {}",
+                format_wait(state.countdown_secs as u64)
             )
         } else {
             format!(
-                "ALL CONDITIONS PASS -> PC Sleeping in {}s / {}s",
-                state.countdown_secs, countdown_max
+                "Nothing is running. Sleeping in {}",
+                format_wait(state.countdown_secs as u64)
             )
         };
 
@@ -1665,17 +1779,26 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
             trigger_sleep = true;
             state.countdown_secs = countdown_max;
             state.unattended_wake_active = false;
+            state.sleep_when_free = false;
         }
     } else {
         all_conditions_pass = false;
-        state.countdown_secs = countdown_max;
-        let first = &blockers[0];
-        let extra = if blockers.len() > 1 {
-            format!(" (+{} other)", blockers.len() - 1)
-        } else {
-            String::new()
+        if !job_blocked {
+            // Only the user is here, and the time since the last input already counts.
+            state.countdown_secs = state.countdown_secs.saturating_sub(elapsed).max(1);
+        }
+        // Name the job rather than the user: that is the part that is worth knowing.
+        let jobs: Vec<&String> = structured_blockers
+            .iter()
+            .zip(&blockers)
+            .filter(|(b, _)| b.condition != 1)
+            .map(|(_, text)| text)
+            .collect();
+        blocker_banner_text = match jobs.len() {
+            0 => blockers[0].clone(),
+            1 => jobs[0].clone(),
+            n => format!("{} (+{} more)", jobs[0], n - 1),
         };
-        blocker_banner_text = format!("BLOCKED BY: {}{}", first, extra);
     }
 
     let trigger_grace_banner = mode == OperationalMode::SmartGuard
@@ -1697,6 +1820,9 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         stage1_display_off_allowed,
         defer_display_off_for_monitor_audio,
         hold_os_wake_lock,
+        hold_display_on,
+        human_present: is_human_active,
+        would_have_slept,
         best_performance_expired,
         log_monitor_off_duration,
         woke_from_sleep_reset,
@@ -1715,10 +1841,8 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         media_lock_active: state.media_lock_session_key.is_some(),
         media_lock_app: state.media_lock_app.clone(),
         trigger_zombie_lease_alert,
-        active_power_owners: active_power_owners,
+        active_power_owners,
         suppressed_browser_request,
-        gpu_effective_threshold_pct: gpu_eff_thresh,
-        gpu_idle_floor_pct: state.gpu_baseline.util_floor(),
         suggested_thresholds,
         cond1_idle,
         cond2_agent_cpu,
@@ -1729,7 +1853,6 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         cond7_spike_filter,
         cond8_monitor_timeout,
         cond9_power_requests,
-        cond10_gpu,
         cond11_mic_cam,
     }
 }
@@ -1773,6 +1896,7 @@ impl PendingBlocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signal::ProbeHealth;
 
     fn base_config() -> EvalConfig {
         EvalConfig::default()
@@ -1788,7 +1912,6 @@ mod tests {
             whole_pc_cpu: 4.0,
             whole_pc_disk_kbps: 40.0,
             whole_pc_net_kbps: 15.0,
-            gpu_util: 1.0,
             now_epoch_secs: now,
             local_hour: 12,
             ..Default::default()
@@ -1801,58 +1924,6 @@ mod tests {
             last_wall_clock_secs: now.saturating_sub(1),
             ..Default::default()
         }
-    }
-
-    /// T1: GPU steady 5-12 %, user idle 5 min -> baseline adapts, filter passes, sleeps.
-    #[test]
-    fn replay_t1_gpu_steady_idle_noise_sleeps() {
-        let cfg = base_config();
-        let mut st = fresh_state(&cfg, 1000);
-        let mut slept = false;
-
-        for t in 0..300 {
-            let mut m = passing_metrics(1000 + t);
-            m.idle_secs = 180 + t as u32;
-            m.gpu_util = 5.0 + ((t % 8) as f32); // oscillates 5..12%
-            m.gpu_power_mw = Some(16_000);
-            let d = evaluate(&cfg, &m, &mut st);
-            assert!(
-                d.cond10_gpu.is_passing,
-                "T1 failed: steady GPU noise {}% blocked at t={}",
-                m.gpu_util, t
-            );
-            if d.trigger_sleep {
-                slept = true;
-                break;
-            }
-        }
-        assert!(slept, "T1 should complete countdown and trigger sleep");
-    }
-
-    /// T2: GPU 60 % sustained 20 s -> blocks, names GPU.
-    #[test]
-    fn replay_t2_gpu_sustained_compute_blocks() {
-        let cfg = base_config();
-        let mut st = fresh_state(&cfg, 1000);
-        let mut blocked = false;
-        let mut blocker_str = String::new();
-
-        for t in 0..25 {
-            let mut m = passing_metrics(1000 + t);
-            m.gpu_util = 60.0;
-            m.gpu_power_mw = Some(150_000);
-            let d = evaluate(&cfg, &m, &mut st);
-            if !d.cond10_gpu.is_passing {
-                blocked = true;
-                blocker_str = d.blocker_banner_text.clone();
-            }
-        }
-        assert!(blocked, "T2 should block on sustained 60% GPU load");
-        assert!(
-            blocker_str.contains("GPU"),
-            "Blocker banner should name GPU: {}",
-            blocker_str
-        );
     }
 
     /// T3: 1-second CPU spike to 50 % every 10 s -> no countdown reset.
@@ -1908,8 +1979,8 @@ mod tests {
             }
         }
         assert!(
-            blocked_msg.contains("cargo.exe"),
-            "T4 should block and name cargo.exe, got: {}",
+            blocked_msg.contains("Cargo"),
+            "T4 should block and name Cargo, got: {}",
             blocked_msg
         );
     }
@@ -2085,10 +2156,7 @@ mod tests {
         let d_off = evaluate(&cfg, &m, &mut st);
         assert_eq!(d_off.intent.code(), "GuardOff");
         assert!(!d_off.hold_os_wake_lock);
-        assert_eq!(
-            d_off.blocker_banner_text,
-            "Paused: watchdog is off. Your normal OS power settings apply."
-        );
+        assert!(!d_off.trigger_sleep);
     }
 
     /// T13: PID lease at zero CPU/IO 20 min -> alert at threshold; no expiry unless enabled.
@@ -2155,16 +2223,10 @@ mod tests {
         let cfg = base_config();
         let mut st = fresh_state(&cfg, 1000);
         let mut m = passing_metrics(1000);
-        m.gpu_health = ProbeHealth::Unavailable("NVML not found".to_string());
         m.power_requests.health = ProbeHealth::Unavailable("Requires Administrator".to_string());
         m.display_request_active = true;
 
         let d = evaluate(&cfg, &m, &mut st);
-        assert!(
-            d.cond10_gpu.is_passing,
-            "T15 unavailable GPU probe must pass"
-        );
-        assert!(d.cond10_gpu.probe_unavailable.is_some());
         assert!(
             d.cond9_power_requests.is_passing,
             "T15 unavailable powercfg probe must pass"
@@ -2251,13 +2313,95 @@ mod tests {
             browser_audio_active: true,
             render_app: "chrome.exe".to_string(),
             session_key: "render::chrome.exe::1".to_string(),
+            audible_apps: vec!["chrome.exe".to_string()],
             ..Default::default()
         };
+        m.power_requests.owners = vec![PowerRequestOwner {
+            category: "DISPLAY".to_string(),
+            caller_type: "PROCESS".to_string(),
+            name: "chrome.exe".to_string(),
+        }];
 
         let d = evaluate(&cfg, &m, &mut st);
-        assert!(!d.all_conditions_pass, "Active video/movie must block sleep");
-        assert!(!d.stage1_display_off_allowed, "Active video/movie must keep display ON");
-        assert!(d.hold_os_wake_lock, "Active video/movie must hold OS wake lock");
+        assert!(
+            !d.all_conditions_pass,
+            "Active video/movie must block sleep"
+        );
+        assert!(
+            !d.stage1_display_off_allowed,
+            "Active video/movie must keep display ON"
+        );
+        assert!(
+            d.hold_os_wake_lock,
+            "Active video/movie must hold OS wake lock"
+        );
         assert!(!d.trigger_sleep);
+    }
+
+    /// Runs one tick per second and says after how many seconds the PC would sleep.
+    fn sleeps_after(
+        cfg: &EvalConfig,
+        secs: u64,
+        mut change: impl FnMut(u64, &mut Metrics),
+    ) -> Option<u64> {
+        let mut st = fresh_state(cfg, 1000);
+        for t in 0..secs {
+            let mut m = passing_metrics(1000 + t);
+            m.idle_secs = t as u32;
+            change(t, &mut m);
+            if evaluate(cfg, &m, &mut st).trigger_sleep {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn sleeps_at_the_chosen_time_and_not_twice_as_late() {
+        let cfg = base_config();
+        let at = sleeps_after(&cfg, 400, |_, _| {}).expect("must sleep");
+        let wanted = cfg.idle_threshold_secs as u64;
+        assert!((wanted..=wanted + 3).contains(&at), "slept after {}s", at);
+    }
+
+    #[test]
+    fn a_running_job_keeps_the_pc_awake_but_not_the_screen() {
+        let cfg = base_config();
+        let mut st = fresh_state(&cfg, 1000);
+        for t in 0..1200u64 {
+            let mut m = passing_metrics(1000 + t);
+            m.idle_secs = 300 + t as u32;
+            m.reporting_agent = Some("Claude Code".to_string());
+            let d = evaluate(&cfg, &m, &mut st);
+            assert!(!d.trigger_sleep);
+            assert!(d.hold_os_wake_lock && !d.hold_display_on);
+            assert!(d.stage1_display_off_allowed);
+        }
+    }
+
+    #[test]
+    fn a_short_burst_only_pauses_the_countdown() {
+        let cfg = base_config();
+        let at = sleeps_after(&cfg, 600, |t, m| {
+            if (60..80).contains(&t) {
+                m.whole_pc_cpu = 95.0;
+            }
+        })
+        .expect("must sleep");
+        let wanted = cfg.idle_threshold_secs as u64;
+        assert!(at < wanted + 60, "a 20 s burst delayed sleep until {}s", at);
+    }
+
+    #[test]
+    fn a_silent_browser_that_forgot_its_request_does_not_count() {
+        let cfg = base_config();
+        let at = sleeps_after(&cfg, 900, |_, m| {
+            m.power_requests.owners = vec![PowerRequestOwner {
+                category: "DISPLAY".to_string(),
+                caller_type: "PROCESS".to_string(),
+                name: "msedge.exe".to_string(),
+            }];
+        });
+        assert!(at.is_some(), "a stuck request must not keep the PC awake");
     }
 }

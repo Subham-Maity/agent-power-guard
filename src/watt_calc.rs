@@ -892,7 +892,10 @@ mod tests {
         }"#;
 
         let parsed: Result<serde_json::Value, _> = serde_json::from_str(raw_json);
-        assert!(parsed.is_ok(), "JSON with registered trademark symbols should parse cleanly");
+        assert!(
+            parsed.is_ok(),
+            "JSON with registered trademark symbols should parse cleanly"
+        );
         let v = parsed.unwrap();
         assert_eq!(v["motherboard"].as_str(), Some("Acer® Aspire™ 7 A715-42G"));
         assert_eq!(v["is_modern_standby"].as_bool(), Some(true));
