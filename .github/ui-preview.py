@@ -81,8 +81,94 @@ with open(DATA / "usage.jsonl", "w") as f:
             "disk": random.randint(200, 9000), "net": random.randint(20, 2500), "p": programs,
         }) + "\n")
 
+# The timeline: what the PC did in the last 300 days
+def timeline():
+    jobs = [
+        ["Claude Code was working"], ["FFmpeg was working"], ["Chrome was downloading"],
+        ["Claude Code was working", "Something was using the network"], ["VLC was showing a video"], ["Docker was working"],
+    ]
+    shares = {"here": {"chrome": 7, "code": 5, "claude": 4, "spotify": 1, "discord": 1}, "wait": {"chrome": 1.5, "explorer": 0.5}}
+    mine = {"Claude": {"claude": 14, "code": 4, "node": 9}, "FFmpeg": {"ffmpeg": 62}, "Chrome": {"chrome": 6}, "VLC": {"vlc": 4}, "Docker": {"docker": 21, "node": 6}}
+    lines = []
+
+    def add(kind, start, secs, why=()):
+        end = min(start + secs, NOW - 30)
+        while start < end:
+            stop = min(end, start - start % 900 + 900) if kind != "sleep" and start > NOW - 86400 * 31 else end
+            part = {"k": kind, "a": start, "b": stop}
+            if why:
+                part["w"] = [[w, 0 if kind == "sleep" else int((stop - start) * (1 if i == 0 else 0.4))] for i, w in enumerate(why)]
+            if kind != "sleep" and start > NOW - 86400 * 31:
+                use = shares.get(kind) or mine[why[0].split()[0]]
+                part["p"] = [[n, round(v * random.uniform(0.6, 1.4), 1), random.randint(1, 400)] for n, v in use.items()]
+            if kind == "sleep":
+                part["s"] = {
+                    "idle": 183, "limit": 180, "cpu": 3.4, "disk_kbps": 42.0, "net_kbps": 11.0,
+                    "before": [random.randint(35, 70) for _ in range(26)] + [6, 4, 3, 3], "woke": "keyboard, mouse or power button",
+                }
+            lines.append(part)
+            start = stop
+        return end
+
+    def away(start, minutes, why, asleep):
+        end = add("work", start, minutes * 60, why)
+        if asleep:
+            end = add("wait", end, 185)
+            end = add("sleep", end, asleep * 60, ["Nobody was there and nothing was running"])
+        lines.append({"k": "dark", "a": min(start + 300, end - 1), "b": end, "w": [["Nobody touched the PC for 5 min", 0]]})
+        return end
+
+    # Ends with a morning that always looks the same
+    last = NOW - 9 * 3600
+    at = NOW - 86400 * 300
+    while at < last:
+        hour = at // 3600 % 24
+        if 1 <= hour < 7:
+            at = away(at, random.randint(20, 110), random.choice(jobs), 60 * (8 - hour) + random.randint(0, 70))
+            if random.random() < 0.15:
+                at += 3600 * random.randint(2, 20)
+            continue
+        at = add("here", at, random.randint(30, 150) * 60)
+        at = away(at, random.randint(5, 70), random.choice(jobs), random.choice([0, 25, 50, 120]))
+    lines[:] = [p for p in lines if p["b"] <= last]
+    at = add("here", last, 5400)
+    at = away(at, 34, jobs[3], 48)
+    at = add("here", at, 4800)
+    at = away(at, 22, jobs[4], 0)
+    at = add("here", at, 4200)
+    at = away(at, 52, jobs[1], 65)
+    add("here", at, 86400)
+    lines.sort(key=lambda p: p["a"])
+    return lines
+
+
+(DATA / "timeline.jsonl").write_text("".join(json.dumps(p) + "\n" for p in timeline()))
+
+# USB devices for "Restart USB"
+USB = pathlib.Path(tempfile.mkdtemp())
+for port, name, vendor, product, parts in [
+    ("1-2", "", "048d", "5702", [("03", "00")]), ("1-3", "Wireless mouse", "046d", "c539", [("03", "02")]),
+    ("1-4", "Mechanical keyboard", "3554", "fa09", [("03", "01")]), ("1-5", "HD webcam", "046d", "081b", [("0e", "00"), ("01", "00")]),
+    ("1-6", "USB headset", "0d8c", "0005", [("01", "00")]), ("1-7", "Wi-Fi adapter", "2357", "012d", [("02", "00")]),
+    ("1-8", "External drive", "1058", "25a2", [("08", "50")]),
+]:
+    for folder, files in [(port, {"product": name, "idVendor": vendor, "idProduct": product, "bDeviceClass": "00"})] + [
+        (f"{port}:1.{i}", {"bInterfaceClass": kind, "bInterfaceProtocol": protocol}) for i, (kind, protocol) in enumerate(parts)
+    ]:
+        (USB / folder).mkdir()
+        for file, text in files.items():
+            (USB / folder / file).write_text(text + "\n")
+
 (pathlib.Path.home() / ".claude").mkdir(exist_ok=True)
 (pathlib.Path.home() / ".cursor").mkdir(exist_ok=True)
+
+
+# Where things are in the tall window
+USB_BUTTON = range(555, 640, 14)
+HISTORY_CLICKS = [
+    ("hour", 275, 105), ("week", 403, 105), ("month", 478, 105), ("year", 546, 105),
+    ("day", 335, 105), ("yesterday", 278, 143), ("open", 565, 375),
+]
 
 
 def ask(folder, port, path):
@@ -100,15 +186,24 @@ def shoot(job):
     folder = home / "agent-power-guard"
     shutil.copytree(DATA, folder)
     (folder / "config.json").write_text(json.dumps(config | {"web_server_port": 50000 + number}))
-    env = os.environ | {"XDG_CONFIG_HOME": str(home), "DISPLAY": f":{50 + number}"}
-    tall = 3400 if page == "dashboard" else 1900
+    env = os.environ | {"XDG_CONFIG_HOME": str(home), "DISPLAY": f":{50 + number}", "APG_USB_FOLDER": str(USB)}
+    tall = 3700 if page == "dashboard" else 2300 if page == "history" else 1900
     screen = subprocess.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", f"1120x{tall}x24"], stderr=subprocess.DEVNULL)
     time.sleep(1)
     with open(OUT / f"{name}.log", "w") as log:
         app = subprocess.Popen([APP, "--page", page], stdout=log, stderr=log, env=env)
         if page in ("dashboard", "tools"):
-            time.sleep(6)
-            ask(folder, 50000 + number, "/api/agent?event=tool&id=1&name=Claude%20Code")
+            began = time.monotonic()
+            while True:
+                try:
+                    ask(folder, 50000 + number, "/api/agent?event=tool&id=1&name=Claude%20Code")
+                    break
+                except OSError:
+                    if time.monotonic() - began > 40:
+                        return f"{name}: the app does not answer"
+                    time.sleep(0.5)
+            print(f"{name}: answered after {time.monotonic() - began:.1f} s", flush=True)
+            time.sleep(5)
         time.sleep(secs)
         picture = ["import", "-window", "root"]
         subprocess.run([*picture, "-crop", "1120x760+0+0", "+repage", str(OUT / f"{name}.png")], check=False, env=env)
@@ -120,16 +215,26 @@ def shoot(job):
             # The insights of a week, with one program opened
             click = lambda x, y: subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "1"], check=False, env=env)
             # A reason more or less above moves the buttons by one row
-            for y in (1275, 1311, 1347, 1383):
+            for y in range(1350, 1500, 18):
                 click(335, y)
             time.sleep(3)
-            click(400, 2600)
+            click(400, 2695)
             time.sleep(3)
             subprocess.run([*picture, str(OUT / f"{name}-week.png")], check=False, env=env)
-            for y in (1275, 1311, 1347, 1383):
+            for y in range(1350, 1500, 18):
                 click(482, y)
             time.sleep(3)
             subprocess.run([*picture, str(OUT / f"{name}-year.png")], check=False, env=env)
+            for y in USB_BUTTON:
+                click(1010, y)
+            time.sleep(2)
+            subprocess.run([*picture, str(OUT / f"{name}-usb.png")], check=False, env=env)
+        if page == "history":
+            click = lambda x, y: subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "1"], check=False, env=env)
+            for what, x, y in HISTORY_CLICKS:
+                click(x, y)
+                time.sleep(2)
+                subprocess.run([*picture, str(OUT / f"{name}-{what}.png")], check=False, env=env)
         if name == "dashboard":
             # The same page on a phone
             key = (folder / "api_token.txt").read_text().strip()
@@ -144,6 +249,8 @@ def shoot(job):
     screen.kill()
     if page == "dashboard" and '"at"' not in (folder / "usage_now.json").read_text():
         return f"{name}: nothing was recorded"
+    if len((folder / "timeline.jsonl").read_text().splitlines()) < 1000:
+        return f"{name}: the timeline got lost"
     crash = folder / "crash.log"
     if crash.exists():
         return f"{name}: {crash.read_text()}"
