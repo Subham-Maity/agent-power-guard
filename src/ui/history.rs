@@ -143,7 +143,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
     });
 }
 
-fn cell(ui: &mut egui::Ui, width: f32, text: String, color: egui::Color32) {
+pub fn cell(ui: &mut egui::Ui, width: f32, text: String, color: egui::Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::hover());
     ui.painter().text(
         rect.left_center(),

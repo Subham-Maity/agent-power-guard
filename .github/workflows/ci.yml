@@ -72,9 +72,14 @@ jobs:
           cargo build --target ${{ matrix.target }}
           $app daemon > daemon.log 2>&1 &
           sleep 12
-          $app status | tee status.json
+          $app status | tee status.txt
           cat daemon.log
+          grep -Eq 'Countdown +: [0-9]+s / [0-9]+s' status.txt
+          # The web page needs the same answer as JSON, and nobody gets it without the key
+          key=$(cat "$(sed -n 's/^Access key: //p' daemon.log)")
+          curl -sf -H "X-APG-Token: $key" http://127.0.0.1:49281/api/status > status.json
           grep -q '"timing"' status.json
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:49281/api/status)" = 401
 
       - name: Release build
         if: matrix.task == 'Release build'

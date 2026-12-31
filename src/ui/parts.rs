@@ -302,8 +302,10 @@ pub fn stat(ui: &mut Ui, label: &str, value: &str, note: &str) {
         } else {
             21.0
         };
-        ui.add(egui::Label::new(heavy(value, size).color(t.text)).truncate())
-            .on_hover_text(value);
+        ui.add(
+            egui::Label::new(heavy(value, size).line_height(Some(28.0)).color(t.text)).truncate(),
+        )
+        .on_hover_text(value);
         ui.add(egui::Label::new(RichText::new(note).size(12.0).color(t.mute)).truncate());
     });
 }

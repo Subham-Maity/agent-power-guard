@@ -214,7 +214,7 @@ agent-power-guard run [--max-mins N] [--reason TEXT] -- <command>
 
 ## <img src="assets/icons/plug.svg" width="22" height="22" align="absmiddle" alt="" /> HTTP API
 
-A local API is served on port `49281`. It binds to `127.0.0.1` and generates a random 256-bit token on first run.
+A local API is served on port `49281`. It answers only this PC until you allow other devices, and generates a random 256-bit token on first run.
 
 **Authentication.** All `/api/*` endpoints require the token in `Authorization: Bearer <token>` or `X-APG-Token: <token>`. The CLI reads the token from `api_token.txt` (see [Configuration](#configuration-and-data-files)). Missing or invalid tokens return `401 Unauthorized`; IPs exceeding 10 failed attempts per minute return `429 Too Many Requests` (`Retry-After: 60`). Comparison is constant-time to prevent timing attacks. When LAN access is enabled, `/api/*` endpoints and `OPTIONS` preflights emit `Access-Control-Allow-Origin: *` for multi-machine fleet polling; otherwise cross-origin browser requests are rejected with `403`.
 
@@ -324,7 +324,7 @@ Agent Power Guard needs **zero mandatory environment variables**. Everything is 
 | Network item | Value |
 |---|---|
 | HTTP API and dashboard port | `49281` |
-| Bind address | `127.0.0.1` (LAN access is opt-in from the **Phone and web** page) |
+| Who may connect | Only this PC. Other devices get `403` until you allow them under **Phone and web** |
 | Wake relay port | passed as an argument (`agent-power-guard relay 49282` in the examples) |
 | Wake-on-LAN default | broadcast `255.255.255.255`, UDP port `9` |
 
@@ -435,7 +435,7 @@ The version is in `Cargo.toml`, `wix/main.wxs` (`Version="x.y.z.0"`), `packaging
 
 ## <img src="assets/icons/lock.svg" width="22" height="22" align="absmiddle" alt="" /> Security
 
-- The API and dashboard bind to `127.0.0.1` by default. Enabling LAN access exposes the dashboard over plain HTTP; use a VPN or Tailscale Serve for access outside your LAN.
+- The port is open on all network addresses, but every request from another device is refused with `403` until you allow it under **Phone and web**. After that the page is reachable in your network over plain HTTP; use a VPN or Tailscale Serve for access outside your LAN.
 - Every `/api/*` request needs the 256-bit token. Treat `api_token.txt`, the pairing URL and the QR code as credentials: they grant control over sleep, leases and power modes.
 - `Host` validation protects against DNS rebinding, and cross-origin browser requests are rejected with `403` when LAN access is off (LAN mode permits authenticated fleet polling via CORS).
 - The dashboard keeps the token (and, if the peers API is unavailable, fleet peer tokens) in browser `localStorage`. Pair only browsers you trust.

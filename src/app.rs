@@ -3916,10 +3916,22 @@ fn handle_cli_command(args: &[String]) {
                         "Agent CPU        : {:.1}% ({})",
                         v["live_agent_cpu"], v["live_agent_proc"]
                     );
-                    println!("GPU (info only)  : {:.1}%", v["live_gpu"]);
-                    println!("Whole-PC CPU     : {:.1}%", v["live_pc_cpu"]);
-                    println!("Whole-PC Disk    : {:.0} KB/s", v["live_pc_disk"]);
-                    println!("Whole-PC Network : {:.0} KB/s", v["live_pc_net"]);
+                    println!(
+                        "GPU (info only)  : {:.1}%",
+                        v["live_gpu"].as_f64().unwrap_or(0.0)
+                    );
+                    println!(
+                        "Whole-PC CPU     : {:.1}%",
+                        v["live_pc_cpu"].as_f64().unwrap_or(0.0)
+                    );
+                    println!(
+                        "Whole-PC Disk    : {:.0} KB/s",
+                        v["live_pc_disk"].as_f64().unwrap_or(0.0)
+                    );
+                    println!(
+                        "Whole-PC Network : {:.0} KB/s",
+                        v["live_pc_net"].as_f64().unwrap_or(0.0)
+                    );
                     println!("Mic/Cam In Use   : {}", v["live_mic_cam_active"]);
                     println!(
                         "Agent Lease      : {} ({})",
@@ -4280,7 +4292,11 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             };
 
             let mem_pct = s.live_mem_pct;
-            push_history(&mut s.history_agent_cpu, enriched.max_agent_cpu);
+            let job_cpu = enriched.running_job.as_ref().map_or(0.0, |j| j.cpu_pct);
+            push_history(
+                &mut s.history_agent_cpu,
+                enriched.max_agent_cpu.max(job_cpu),
+            );
             push_history(&mut s.history_gpu, gpu_reading.util_pct);
             push_history(&mut s.history_pc_cpu, self_adjusted_pc_cpu);
             push_history(&mut s.history_pc_disk, effective_disk_now);
@@ -5026,14 +5042,17 @@ pub fn run_headless_daemon() {
         set_startup_task(true);
     }
     let port = config.web_server_port;
+    let lan = config.allow_lan_access;
     let state = Arc::new(Mutex::new(SharedState::new(config)));
     let rate_limiter = Arc::new(RateLimiter::new());
 
     start_web_server(Arc::clone(&state), port, rate_limiter);
-    let token = get_or_create_api_token();
+    get_or_create_api_token();
     println!("Watchdog daemon active.");
-    println!("REST API listening on: http://0.0.0.0:{}", port);
-    println!("API Token: {}", token);
+    println!("Web page: http://127.0.0.1:{}", port);
+    println!("Other devices: {}", if lan { "allowed" } else { "refused" });
+    // The key itself stays out of the log.
+    println!("Access key: {}", get_api_token_path().display());
     println!("Press Ctrl+C to terminate daemon.");
     println!("==================================================");
 

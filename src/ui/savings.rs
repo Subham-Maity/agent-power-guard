@@ -245,23 +245,16 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
         }
         for r in list.iter().rev().take(30) {
             ui.horizontal(|ui| {
-                let cell = |ui: &mut egui::Ui, w: f32, text: String, color| {
-                    ui.add_sized(
-                        [w, 20.0],
-                        egui::Label::new(egui::RichText::new(text).size(12.5).color(color))
-                            .halign(egui::Align::LEFT),
-                    );
-                };
                 let kind = if r.event_type == "sleep" {
                     "Asleep"
                 } else {
                     "Screen off"
                 };
-                cell(ui, 130.0, format_epoch_local(r.timestamp), t.mute);
-                cell(ui, 90.0, kind.to_string(), t.text);
-                cell(ui, 90.0, format_human_duration(r.duration_secs), t.soft);
-                cell(ui, 90.0, format!("{:.3} kWh", r.kwh_saved), t.soft);
-                cell(ui, 90.0, format!("{}{:.2}", money, r.cost_saved), t.soft);
+                super::history::cell(ui, 130.0, format_epoch_local(r.timestamp), t.mute);
+                super::history::cell(ui, 90.0, kind.to_string(), t.text);
+                super::history::cell(ui, 90.0, format_human_duration(r.duration_secs), t.soft);
+                super::history::cell(ui, 90.0, format!("{:.3} kWh", r.kwh_saved), t.soft);
+                super::history::cell(ui, 90.0, format!("{}{:.2}", money, r.cost_saved), t.soft);
             });
         }
         line(ui);

@@ -260,7 +260,7 @@ fn graphs(ui: &mut egui::Ui, s: &mut SharedState) {
         },
         Graph {
             label: "Agents and jobs",
-            note: "Processor use of the busiest watched program",
+            note: "The busiest job",
             values: values(&s.history_agent_cpu),
             top: None,
             limit: None,
