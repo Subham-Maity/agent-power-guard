@@ -679,6 +679,11 @@ pub fn normalize_currency_input(raw: &str) -> String {
     {
         return found.symbol.to_string();
     }
+    // A number behind the sign would stand in front of every amount: "₹9" shows 0.00 as ₹90.00.
+    if trimmed.chars().any(char::is_numeric) {
+        let sign: String = trimmed.chars().filter(|c| !c.is_numeric()).collect();
+        return normalize_currency_input(sign.trim_matches([' ', '.', ',', '-', '+']));
+    }
     trimmed.to_string()
 }
 
@@ -770,6 +775,10 @@ mod tests {
         assert_eq!(normalize_currency_input("INR"), "₹");
         assert_eq!(normalize_currency_input("USD"), "$");
         assert_eq!(normalize_currency_input("BDT "), "BDT");
+        assert_eq!(normalize_currency_input("₹9"), "₹");
+        assert_eq!(normalize_currency_input("₹ 9.50"), "₹");
+        assert_eq!(normalize_currency_input("INR 9"), "₹");
+        assert_eq!(normalize_currency_input("12"), "");
     }
 
     #[test]

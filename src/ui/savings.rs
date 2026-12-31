@@ -150,12 +150,16 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
             "",
             50_000.0,
         );
+        let listed = MAJOR_CURRENCIES
+            .iter()
+            .any(|x| x.symbol == s.config.currency_symbol);
         setting(ui, "Currency", "", |ui| {
             let current = MAJOR_CURRENCIES
                 .iter()
                 .find(|x| x.symbol == s.config.currency_symbol)
                 .map(|x| x.label.to_string())
-                .unwrap_or_else(|| format!("Own sign: {}", s.config.currency_symbol));
+                .filter(|_| !local.own_currency)
+                .unwrap_or_else(|| "Own sign".to_string());
             egui::ComboBox::from_id_salt("currency")
                 .selected_text(current)
                 .show_ui(ui, |ui| {
@@ -165,23 +169,35 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
                             .clicked()
                         {
                             s.config.currency_symbol = x.symbol.to_string();
+                            s.custom_currency_input = x.symbol.to_string();
+                            local.own_currency = false;
                             changed = true;
                         }
                     }
+                    if ui
+                        .selectable_label(local.own_currency || !listed, "Own sign")
+                        .clicked()
+                    {
+                        local.own_currency = true;
+                        s.custom_currency_input.clear();
+                    }
                 });
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut s.custom_currency_input)
-                        .desired_width(46.0)
-                        .hint_text("Own"),
-                )
-                .lost_focus()
+            if (local.own_currency || !listed)
+                && ui
+                    .add(
+                        egui::TextEdit::singleline(&mut s.custom_currency_input)
+                            .desired_width(60.0)
+                            .char_limit(6)
+                            .hint_text("Sign"),
+                    )
+                    .lost_focus()
             {
                 let own = normalize_currency_input(&s.custom_currency_input);
                 if !own.is_empty() && own != s.config.currency_symbol {
                     s.config.currency_symbol = own;
                     changed = true;
                 }
+                s.custom_currency_input = s.config.currency_symbol.clone();
             }
         });
         setting(

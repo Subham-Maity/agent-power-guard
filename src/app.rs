@@ -19,6 +19,7 @@ pub mod signal;
 #[cfg(test)]
 mod situations;
 pub mod ui;
+pub mod usage;
 pub mod watt_calc;
 
 use std::collections::VecDeque;
@@ -222,6 +223,8 @@ pub struct AppConfig {
 
     // Phase 2.1: Block History
     pub block_history_enabled: bool,
+    /// What the PC and its programs used, for the insights
+    pub record_usage: bool,
     pub block_history_retention_days: u32,
 
     // Phase 2.2: Notifications
@@ -346,6 +349,7 @@ impl Default for AppConfig {
             suggestions: Vec::new(),
 
             block_history_enabled: true,
+            record_usage: true,
             block_history_retention_days: 14,
 
             notify_ntfy_url: String::new(),
@@ -726,7 +730,11 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = get_config_path();
         if let Ok(content) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&content) {
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&content) {
+                cfg.currency_symbol = match normalize_currency_input(&cfg.currency_symbol) {
+                    sign if sign.is_empty() => Self::default().currency_symbol,
+                    sign => sign,
+                };
                 return cfg;
             }
         }
@@ -1577,6 +1585,7 @@ pub struct SharedState {
     pub current_primary_blocker: Option<String>,
     pub current_all_blockers: Vec<String>,
     pub current_programs: Vec<advisor::BlockedBy>,
+    pub usage: usage::Log,
 
     pub advisor_busy: bool,
     pub advisor_error: Option<String>,
@@ -1756,6 +1765,7 @@ impl SharedState {
             monitor_standby_start: None,
 
             block_history: Vec::new(),
+            usage: usage::Log::open(get_config_path().parent().map(PathBuf::from)),
             current_block_start_epoch_secs: None,
             current_primary_blocker: None,
             current_all_blockers: Vec::new(),
@@ -4054,6 +4064,8 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
     let mut last_best_perf_notif = 0u64;
     let mut workload_mgr = crate::diag::SyntheticWorkloadManager::new();
     let mut input_shield = crate::diag::InputShield::new();
+    let mut rounds = 0u64;
+    let mut last_usage = Instant::now();
 
     loop {
         let loop_start = Instant::now();
@@ -4080,15 +4092,22 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
         let screen_requested = probes::screen_requested();
 
         sys.refresh_cpu_usage();
+        let what = ProcessRefreshKind::nothing()
+            .with_cpu()
+            .with_disk_usage()
+            // On Linux threads would count as programs of their own
+            .without_tasks();
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing()
-                .with_cpu()
-                .with_disk_usage()
-                // On Linux threads would count as programs of their own
-                .without_tasks(),
+            // Memory changes slowly
+            if rounds % 10 == 0 {
+                what.with_memory()
+            } else {
+                what
+            },
         );
+        rounds += 1;
 
         disks.refresh_specifics(false, DiskRefreshKind::nothing().with_io_usage());
         nets.refresh(false);
@@ -4105,6 +4124,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
         }
         let whole_pc_disk_kbps = (total_disk_r + total_disk_w) as f32 / 1024.0;
 
+        let programs = usage::read_programs(&sys);
         let gpu_reading = probes::sample_gpu_probe();
         let (mic_held, cam_held, mic_cam_app) = check_mic_camera_active();
         let mut audio_reading = audio_media_shared
@@ -4578,6 +4598,52 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                     check_and_rotate_block_history();
                     advisor::check_now_and_then(&mut s, &state, now_wall);
                 }
+            }
+
+            // What the PC and its programs used. The first readings still contain older values.
+            let since_last = last_usage.elapsed().as_secs_f64();
+            last_usage = Instant::now();
+            if s.config.record_usage && rounds > 3 && !s.diag_session.active {
+                let mut awake: Vec<String> = Vec::new();
+                for b in s.structured_blockers.iter().filter(|b| b.condition != 1) {
+                    let named = matches!(b.name.as_str(), "Job running" | "Playing" | "Call");
+                    let who = match &b.ignore_target {
+                        Some(process) => jobs::program_stem(process),
+                        // "Claude Code" is the program "claude", when that is running
+                        None if named => {
+                            let first = b.who.to_lowercase();
+                            let first = first.split(' ').next().unwrap_or_default();
+                            match programs.contains_key(first) {
+                                true => first.to_string(),
+                                false => b.who.clone(),
+                            }
+                        }
+                        None => continue,
+                    };
+                    if decision.would_have_slept && !who.is_empty() && !awake.contains(&who) {
+                        awake.push(who);
+                    }
+                }
+                let moment = usage::Moment {
+                    now: now_wall,
+                    // After sleep only this one second counts
+                    secs: if since_last > 10.0 { 1.0 } else { since_last },
+                    doing: if decision.human_present {
+                        usage::Doing::Here
+                    } else if s.structured_blockers.iter().any(|b| b.condition != 1) {
+                        usage::Doing::Working
+                    } else {
+                        usage::Doing::Nothing
+                    },
+                    screen_off: screen.is_off().unwrap_or(s.monitor_off_triggered_this_idle),
+                    cpu: whole_pc_cpu,
+                    mem: mem_pct,
+                    gpu: gpu_reading.util_pct,
+                    disk_mb: whole_pc_disk_kbps / 1024.0,
+                    net_mb: filtered_pc_net_kbps / 1024.0,
+                };
+                s.usage
+                    .record(&moment, local_offset_secs(), &programs, &awake);
             }
 
             // Notifications (§5.6, §5.9, §6)

@@ -338,7 +338,7 @@ pub fn stat(ui: &mut Ui, label: &str, value: &str, note: &str) {
 }
 
 /// The next round number, for the top of a graph.
-fn round_up(v: f32) -> f32 {
+pub fn round_up(v: f32) -> f32 {
     let step = 10f32.powf(v.max(0.001).log10().floor());
     [1.0, 2.0, 5.0, 10.0]
         .iter()

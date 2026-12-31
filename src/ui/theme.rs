@@ -23,6 +23,8 @@ pub struct Palette {
     pub good: Color32,
     /// Lines and bars in graphs
     pub mark: Color32,
+    /// Someone at the PC, working alone, on for nothing. Also told apart by colour-blind people.
+    pub series: [Color32; 3],
 }
 
 const fn hex(v: u32) -> Color32 {
@@ -45,6 +47,7 @@ const DARK: Palette = Palette {
     danger_deep: hex(0x3b2020),
     good: hex(0x7ccba2),
     mark: hex(0xc08c37),
+    series: [hex(0x3f93c9), hex(0xc08c37), hex(0xcc5a86)],
 };
 
 const LIGHT: Palette = Palette {
@@ -63,6 +66,7 @@ const LIGHT: Palette = Palette {
     danger_deep: hex(0xfae3e0),
     good: hex(0x25744c),
     mark: hex(0x8f651a),
+    series: [hex(0x1f7fae), hex(0x8f651a), hex(0xb03a78)],
 };
 
 fn palette(dark: bool) -> Palette {

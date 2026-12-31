@@ -6,6 +6,7 @@ mod dashboard;
 mod history;
 mod icons;
 mod ignored;
+mod insights;
 mod parts;
 mod remote;
 mod rules;
@@ -30,6 +31,10 @@ pub struct Local {
     new_ignored: String,
     new_wake: String,
     history_days: u64,
+    own_currency: bool,
+    insights: insights::View,
+    /// How far down the dashboard they begin
+    insights_place: Option<f32>,
     /// The button that waits for a second click.
     confirm: Option<&'static str>,
 }
@@ -207,6 +212,7 @@ fn pause_sleep(s: &mut SharedState) {
 fn leave(s: &mut SharedState) {
     release_system_settings(s);
     s.config.save();
+    s.usage.save();
     std::process::exit(0);
 }
 
@@ -764,7 +770,7 @@ impl eframe::App for AgentPowerGuardApp {
                         self.notices(ui, s);
                         let local = &mut self.local;
                         match s.page {
-                            Page::Dashboard => dashboard::page(ui, s),
+                            Page::Dashboard => dashboard::page(ui, s, local),
                             Page::History => history::page(ui, s, local),
                             Page::Savings => savings::page(ui, s, local),
                             Page::Timing => timing::page(ui, s, local),

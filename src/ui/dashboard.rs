@@ -2,7 +2,7 @@
 
 use super::parts::*;
 use super::theme::pal;
-use super::{blocker_text, clock, headline, profile_text};
+use super::{blocker_text, clock, headline, insights, profile_text, Local};
 use crate::*;
 
 fn percent(v: f32) -> String {
@@ -17,7 +17,7 @@ fn rate(kbps: f32) -> String {
     }
 }
 
-pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
+pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
     title_row(ui, "Dashboard", "", |ui| {
         if button(ui, "Sleep now", Kind::Normal).clicked() {
             super::sleep_soon();
@@ -30,6 +30,21 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
     modes(ui, s);
     graphs(ui, s);
     programs(ui, s);
+    hold_still(ui, &mut local.insights_place);
+    insights::section(ui, s, local);
+}
+
+/// Reasons above come and go. Whoever reads further down should not lose the line.
+fn hold_still(ui: &mut egui::Ui, place: &mut Option<f32>) {
+    let top = ui.cursor().top();
+    let now = top - ui.min_rect().top();
+    let moved = now - place.replace(now).unwrap_or(now);
+    if moved.abs() > 0.5 && top < ui.clip_rect().center().y {
+        ui.scroll_with_delta_animation(
+            egui::vec2(0.0, -moved),
+            egui::style::ScrollAnimation::none(),
+        );
+    }
 }
 
 fn now(ui: &mut egui::Ui, s: &mut SharedState) {
@@ -285,13 +300,15 @@ fn programs(ui: &mut egui::Ui, s: &mut SharedState) {
             None => rows.push((name, p.name.clone(), p.cpu_pct, p.is_ignored)),
         }
     }
-    if rows.is_empty() {
-        return;
-    }
+    const SHOWN: usize = 6;
+    const ROW: f32 = 30.0;
     card(ui, |ui| {
-        card_title(ui, "Busiest programs");
-        for (name, process, cpu, ignored) in rows.into_iter().take(6) {
+        card_title(ui, "Busiest right now");
+        // Always the same height, otherwise everything below jumps every second
+        let missing = SHOWN.saturating_sub(rows.len()) as f32;
+        for (name, process, cpu, ignored) in rows.into_iter().take(SHOWN) {
             ui.horizontal(|ui| {
+                ui.set_height(ROW);
                 ui.label(egui::RichText::new(name).color(t.text));
                 ui.label(
                     egui::RichText::new(process.clone())
@@ -312,5 +329,6 @@ fn programs(ui: &mut egui::Ui, s: &mut SharedState) {
                 });
             });
         }
+        ui.add_space(missing * (ROW + ui.spacing().item_spacing.y));
     });
 }
