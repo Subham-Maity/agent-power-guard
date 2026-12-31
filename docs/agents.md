@@ -17,12 +17,24 @@ Without any of them the app still notices most work: it recognises running progr
 
 Open **Coding tools** and press **Connect** next to a tool.
 
-- **Claude Code, Codex and Gemini CLI** get a hook. The tool itself runs `agent-power-guard hook "<name>"` when you send a prompt and when the answer is done. This costs no tokens and does not depend on the model. Codex asks once whether it may run the hook: type `/hooks` and allow it.
+- **Claude Code, Codex and Gemini CLI** get a hook. The tool itself runs `agent-power-guard hook "<name>"` when something happens. This costs no tokens and does not depend on the model. Codex asks once whether it may run the hook: type `/hooks` and allow it.
 - **Antigravity, Cursor, Windsurf and VS Code** get an MCP server. The agent is asked to report the start and the end of a task.
 
 The app adds one entry to the settings file of the tool and saves the old file next to it as `<file>.before-power-guard`. **Disconnect** removes only this entry.
 
-If a tool crashes and never reports the end, its report runs out by itself.
+### What Claude Code reports
+
+| When | What the app does |
+|---|---|
+| You send a prompt, a tool ends | The PC stays awake |
+| One command runs for a long time | Stays awake for up to 2 hours without other news |
+| It asks for permission or asks a question | Sends you a message and stays awake for 15 minutes, or until you answer |
+| It answered, but a background task or a subagent is still running | Stays awake until that is done, for up to 2 hours |
+| It planned to go on within the hour | Stays awake for it |
+| You press Esc, or the usage limit is reached | Counts as done at once |
+| The window is closed or crashes | Counts as done within seconds |
+
+The report for Esc needs Claude Code 2.1.335 or newer. Codex and Gemini CLI report the start, each tool and the end.
 
 ---
 
@@ -54,7 +66,7 @@ On Windows use the full path, for example `C:\\Program Files\\AgentPowerGuard\\a
 
 ## 3. A command that keeps the PC awake
 
-The simplest and most resilient way to run any agent or long task:
+Works with any agent and any long task:
 
 ```bash
 # Wrap Claude Code
@@ -70,11 +82,9 @@ agent-power-guard run -- cargo test --workspace
 agent-power-guard run --reason "LoRA fine-tuning" -- python train.py
 ```
 
-### Key Advantages
-- **PID-Bound Auto-Release:** Automatically acquires a lease tied to the spawned child's Process ID.
-- **Crash-Proof:** If the agent exits, panics, or crashes, the watchdog detects the dead PID within 1–2 seconds and immediately releases the lease.
-- **Ctrl+C Propagation:** Pressing `Ctrl+C` terminates the child gracefully and releases the power lease.
-- **Exit Code Forwarding:** Preserves and forwards the child's exact exit code.
+- Ends together with the command, also when it crashes.
+- `Ctrl+C` works as usual.
+- The exit code of the command is passed on.
 
 ---
 
