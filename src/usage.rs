@@ -478,7 +478,7 @@ impl Report {
 }
 
 /// Year, month and day of a day number since 1970.
-fn date(day: u64) -> (i64, u32, u32) {
+pub fn date(day: u64) -> (i64, u32, u32) {
     let z = day as i64 + 719_468;
     let era = z / 146_097;
     let doe = z % 146_097;
@@ -496,7 +496,7 @@ const MONTHS: [&str; 12] = [
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// Monday is 0.
-fn weekday(day: u64) -> usize {
+pub fn weekday(day: u64) -> usize {
     ((day + 3) % 7) as usize
 }
 
@@ -504,7 +504,22 @@ pub fn weekday_name(i: usize) -> &'static str {
     WEEKDAYS[i % 7]
 }
 
-fn day_text(day: u64) -> String {
+/// The day number since 1970 of a date.
+pub fn day_number(year: i64, month: u32, day: u32) -> u64 {
+    let y = year - i64::from(month <= 2);
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468).max(0) as u64
+}
+
+pub fn month_name(month: u32) -> &'static str {
+    MONTHS[(month.max(1) as usize - 1) % 12]
+}
+
+pub fn day_text(day: u64) -> String {
     let (_, m, d) = date(day);
     format!("{} {}", d, MONTHS[m as usize - 1])
 }
@@ -641,7 +656,7 @@ impl Log {
         }
         for (cells, sums) in report.week.iter_mut().zip(week) {
             for (cell, (cpu, on)) in cells.iter_mut().zip(sums) {
-                *cell = (on >= 60.0).then_some((cpu / on) as f32);
+                *cell = (on >= 60.0).then_some((cpu / on).min(100.0) as f32);
             }
         }
         report.programs = programs.into_values().collect();

@@ -377,6 +377,8 @@ pub struct Decision {
     pub countdown_secs: u32,
     pub countdown_max: u32,
     pub trigger_sleep: bool,
+    /// For the timeline: why it sleeps now
+    pub sleep_because: &'static str,
     pub trigger_grace_banner: bool,
     pub stage1_display_off_allowed: bool,
     pub defer_display_off_for_monitor_audio: bool,
@@ -1768,12 +1770,14 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         && job_blocked
         && metrics.idle_secs >= effective_idle_threshold;
     let mut trigger_sleep = false;
+    let mut sleep_because = "";
     let all_conditions_pass;
     let blocker_banner_text;
 
     if critical_battery_sleep {
         all_conditions_pass = true;
         trigger_sleep = true;
+        sleep_because = "The battery was almost empty";
         state.countdown_secs = 0;
         blocker_banner_text = format!(
             "Battery is almost empty ({}%, limit {}%). Sleeping to protect your work",
@@ -1816,6 +1820,13 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
 
         if state.countdown_secs == 0 {
             trigger_sleep = true;
+            sleep_because = if state.unattended_wake_active {
+                "The PC had woken up by itself and nobody came"
+            } else if state.sleep_when_free {
+                "The work was done and nobody was there"
+            } else {
+                crate::story::QUIET
+            };
             state.countdown_secs = countdown_max;
             state.unattended_wake_active = false;
             state.sleep_when_free = false;
@@ -1859,6 +1870,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         countdown_secs: state.countdown_secs,
         countdown_max,
         trigger_sleep,
+        sleep_because,
         trigger_grace_banner,
         stage1_display_off_allowed,
         defer_display_off_for_monitor_audio,

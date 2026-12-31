@@ -10,6 +10,7 @@ agent-power-guard lease 30 "Compiling LLVM"           # stay awake for 30 minute
 agent-power-guard release                             # end that early
 agent-power-guard postpone 15                         # do not sleep for 15 minutes
 agent-power-guard sleep                               # sleep now
+agent-power-guard usb                                 # list what "Restart USB" would restart, changes nothing
 agent-power-guard run -- <command>                    # stay awake until a command ends
 agent-power-guard wol 00:11:22:33:44:55               # wake another PC
 agent-power-guard wol 00:11:22:33:44:55 192.168.1.255 # the same, through one network

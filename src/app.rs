@@ -18,8 +18,10 @@ pub mod reports;
 pub mod signal;
 #[cfg(test)]
 mod situations;
+pub mod story;
 pub mod ui;
 pub mod usage;
+pub mod usb;
 pub mod watt_calc;
 
 use std::collections::VecDeque;
@@ -226,6 +228,8 @@ pub struct AppConfig {
     /// What the PC and its programs used, for the insights
     pub record_usage: bool,
     pub block_history_retention_days: u32,
+    /// How long the timeline is kept
+    pub timeline_days: u32,
 
     // Phase 2.2: Notifications
     pub notify_ntfy_url: String,
@@ -351,6 +355,7 @@ impl Default for AppConfig {
             block_history_enabled: true,
             record_usage: true,
             block_history_retention_days: 14,
+            timeline_days: 400,
 
             notify_ntfy_url: String::new(),
             notify_ntfy_token: String::new(),
@@ -783,34 +788,8 @@ pub struct BlockRecord {
     pub programs: Vec<advisor::BlockedBy>,
 }
 
-#[derive(Debug, Clone)]
-pub struct TopBlockerStat {
-    pub name: String,
-    pub total_secs: u64,
-    pub count: usize,
-}
-
 /// Shorter waits are not worth a line in the history.
 const MIN_HISTORY_SECS: u64 = 10;
-
-pub fn calculate_top_blockers(history: &[BlockRecord]) -> Vec<TopBlockerStat> {
-    let mut map: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
-    for rec in history {
-        let entry = map.entry(rec.primary_blocker.clone()).or_insert((0, 0));
-        entry.0 += rec.duration_secs;
-        entry.1 += 1;
-    }
-    let mut list: Vec<TopBlockerStat> = map
-        .into_iter()
-        .map(|(name, (total_secs, count))| TopBlockerStat {
-            name,
-            total_secs,
-            count,
-        })
-        .collect();
-    list.sort_by(|a, b| b.total_secs.cmp(&a.total_secs));
-    list
-}
 
 #[derive(Debug, Clone)]
 pub struct LastNightSummary {
@@ -1586,6 +1565,7 @@ pub struct SharedState {
     pub current_all_blockers: Vec<String>,
     pub current_programs: Vec<advisor::BlockedBy>,
     pub usage: usage::Log,
+    pub story: story::Log,
 
     pub advisor_busy: bool,
     pub advisor_error: Option<String>,
@@ -1766,6 +1746,7 @@ impl SharedState {
 
             block_history: Vec::new(),
             usage: usage::Log::open(get_config_path().parent().map(PathBuf::from)),
+            story: story::Log::open(get_config_path().parent().map(PathBuf::from)),
             current_block_start_epoch_secs: None,
             current_primary_blocker: None,
             current_all_blockers: Vec::new(),
@@ -1857,6 +1838,12 @@ impl SharedState {
 
         s.load_energy_history();
         s.load_block_history();
+        if s.story.is_empty() {
+            s.story.bring_in(story::from_older_versions(
+                &s.block_history,
+                &s.energy_history,
+            ));
+        }
         s
     }
 
@@ -2100,6 +2087,7 @@ impl SharedState {
 
     pub fn clear_block_history(&mut self) {
         self.block_history.clear();
+        self.story.clear();
         let path = get_block_history_path();
         let _ = std::fs::remove_file(path);
     }
@@ -2137,7 +2125,17 @@ fn get_primary_mac(networks: &Networks) -> String {
 // Platform Implementation: Sleep
 // ----------------------------------------------------------------------------
 
-pub fn sleep_now() -> bool {
+/// Puts the PC to sleep and remembers who wanted it. Returns after it has woken up again.
+pub fn sleep_because(why: &str) -> bool {
+    story::will_sleep(why);
+    let ok = sleep_now();
+    if !ok {
+        story::did_not_sleep();
+    }
+    ok
+}
+
+fn sleep_now() -> bool {
     #[cfg(windows)]
     {
         unsafe {
@@ -2987,7 +2985,7 @@ fn handle_http_client(
             let mut s = state.lock().unwrap();
             s.set_toast("Remote command: Sleep Now executed.");
         }
-        let _ = sleep_now();
+        let _ = sleep_because("Asked for from the phone, the web page or a command");
         let body = r#"{"status":"ok","message":"System sleep command issued"}"#;
         send_http_json(&mut stream, "200 OK", body, allow_lan);
         return;
@@ -3076,7 +3074,7 @@ fn handle_http_client(
                 (ss, json)
             };
             if should_sleep {
-                let _ = sleep_now();
+                let _ = sleep_because("Asked for from the phone or the web page");
             }
             send_http_json(&mut stream, "200 OK", &body, allow_lan);
         } else {
@@ -3845,6 +3843,13 @@ fn handle_cli_command(args: &[String]) {
     }
     let cmd = args[1].to_lowercase();
     match cmd.as_str() {
+        usb::COMMAND => {
+            let wanted = args.get(2).map(String::as_str).unwrap_or("");
+            std::process::exit(usb::restart(wanted));
+        }
+        "usb" => {
+            usb::print_list();
+        }
         "--synthetic-worker" => {
             let duration_secs = args
                 .get(2)
@@ -4003,6 +4008,7 @@ fn handle_cli_command(args: &[String]) {
             println!("  agent-power-guard status                                           - Query watchdog status");
             println!("  agent-power-guard postpone [mins]                                  - Postpone sleep by N minutes");
             println!("  agent-power-guard sleep                                            - Trigger immediate system sleep");
+            println!("  agent-power-guard usb                                              - List what \"Restart USB\" on the dashboard would restart");
             println!("  agent-power-guard wol <mac> [broadcast]                            - Send Wake-on-LAN magic packet to wake remote PC");
             println!("  agent-power-guard daemon                                           - Run headless background watchdog daemon");
             println!("  agent-power-guard service install                                  - Register autostart background service");
@@ -4139,6 +4145,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
         let (local_h, local_m) = get_local_hour_minute();
 
         let trigger_sleep;
+        let why_sleep;
         let mut trigger_monitor_off = false;
         let mut set_screen_timer: Option<(u32, u32)> = None;
         let mut diag_action = crate::diag::DiagTickAction {
@@ -4486,6 +4493,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             s.cond11_mic_cam = decision.cond11_mic_cam;
 
             trigger_sleep = decision.trigger_sleep;
+            why_sleep = decision.sleep_because;
             wake_hold = probes::WakeHold::new(decision.hold_os_wake_lock, decision.hold_display_on);
 
             if decision.stage1_display_off_allowed
@@ -4644,6 +4652,47 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 };
                 s.usage
                     .record(&moment, local_offset_secs(), &programs, &awake);
+            }
+
+            // The story of the day
+            if s.config.block_history_enabled && !s.diag_session.active {
+                let mut reasons: Vec<String> = Vec::new();
+                match decision.operational_mode {
+                    OperationalMode::BestPerformance => {
+                        reasons.push("You chose Always on".to_string())
+                    }
+                    OperationalMode::GuardOff => reasons.push(story::SWITCHED_OFF.to_string()),
+                    OperationalMode::SmartGuard => {
+                        for b in s.structured_blockers.iter().filter(|b| b.condition != 1) {
+                            let text = b.past_text();
+                            if !reasons.contains(&text) {
+                                reasons.push(text);
+                            }
+                        }
+                    }
+                }
+                let screen_off = screen.is_off().unwrap_or(s.monitor_off_triggered_this_idle);
+                let tick = story::Tick {
+                    now: now_wall,
+                    zone: local_offset_secs(),
+                    here: decision.human_present
+                        || (!s.config.cond1_idle_enabled && idle_secs < 60),
+                    idle: idle_secs as u64,
+                    limit: decision.countdown_max as u64,
+                    reasons: &reasons,
+                    screen_off,
+                    cpu: whole_pc_cpu,
+                    disk_kbps: whole_pc_disk_kbps,
+                    net_kbps: filtered_pc_net_kbps,
+                    woke: decision.detected_wake_classification.map(|c| c.text()),
+                };
+                let names = (s.config.record_usage && rounds > 3).then_some(&programs);
+                s.story.record(&tick, names);
+                if now_wall % 3600 == 0 {
+                    let days = s.config.timeline_days.max(1) as u64;
+                    s.story
+                        .forget_before(now_wall.saturating_sub(days * 86_400));
+                }
             }
 
             // Notifications (§5.6, §5.9, §6)
@@ -5084,6 +5133,10 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
         if trigger_monitor_off && !is_diag_active {
             screen_off_tries += 1;
             last_screen_off = Instant::now();
+            story::will_go_dark(&format!(
+                "Nobody touched the PC for {}",
+                format_human_duration(idle_secs as u64)
+            ));
             display::turn_off_now();
         }
 
@@ -5093,7 +5146,10 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            let ok = sleep_now();
+            if let Ok(s) = state.lock() {
+                s.story.save();
+            }
+            let ok = sleep_because(why_sleep);
             let after_sleep = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -7360,6 +7416,27 @@ mod tests {
     }
 
     #[test]
+    fn test_last_night_summary() {
+        let record = |from: u64, to: u64, why: &str| BlockRecord {
+            start_epoch_secs: from,
+            end_epoch_secs: to,
+            duration_secs: to - from,
+            primary_blocker: why.to_string(),
+            all_blockers: vec![why.to_string()],
+            programs: Vec::new(),
+        };
+        let history = [
+            record(1000, 1300, "Node was working"),
+            record(1400, 1500, "idman was downloading"),
+            record(1600, 1800, "Node was working"),
+        ];
+        let summary = calculate_last_night_summary(&history, 2000);
+        assert_eq!(summary.total_blocked_secs, 600);
+        assert_eq!(summary.top_blocker.as_deref(), Some("Node was working"));
+        assert_eq!(summary.event_count, 3);
+    }
+
+    #[test]
     fn test_all_conditions_pass() {
         let cfg = make_test_config();
         let metrics = make_passing_metrics();
@@ -7746,54 +7823,6 @@ mod tests {
                 "AgentPowerGuard-windows-x64.msi"
             );
         }
-    }
-
-    #[test]
-    fn test_top_blockers_and_last_night_summary() {
-        let history = vec![
-            BlockRecord {
-                start_epoch_secs: 1000,
-                end_epoch_secs: 1300,
-                duration_secs: 300,
-                primary_blocker: "Agent CPU (node 4.5%)".to_string(),
-                all_blockers: vec!["Agent CPU (node 4.5%)".to_string()],
-                programs: Vec::new(),
-            },
-            BlockRecord {
-                start_epoch_secs: 1400,
-                end_epoch_secs: 1500,
-                duration_secs: 100,
-                primary_blocker: "Active Download (idman)".to_string(),
-                all_blockers: vec!["Active Download (idman)".to_string()],
-                programs: Vec::new(),
-            },
-            BlockRecord {
-                start_epoch_secs: 1600,
-                end_epoch_secs: 1800,
-                duration_secs: 200,
-                primary_blocker: "Agent CPU (node 4.5%)".to_string(),
-                all_blockers: vec!["Agent CPU (node 4.5%)".to_string()],
-                programs: Vec::new(),
-            },
-        ];
-
-        let top = calculate_top_blockers(&history);
-        assert_eq!(top.len(), 2);
-        assert_eq!(top[0].name, "Agent CPU (node 4.5%)");
-        assert_eq!(top[0].total_secs, 500);
-        assert_eq!(top[0].count, 2);
-
-        assert_eq!(top[1].name, "Active Download (idman)");
-        assert_eq!(top[1].total_secs, 100);
-        assert_eq!(top[1].count, 1);
-
-        let summary = calculate_last_night_summary(&history, 2000);
-        assert_eq!(summary.total_blocked_secs, 600);
-        assert_eq!(
-            summary.top_blocker.as_deref(),
-            Some("Agent CPU (node 4.5%)")
-        );
-        assert_eq!(summary.event_count, 3);
     }
 
     #[test]

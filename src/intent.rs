@@ -277,6 +277,15 @@ impl WakeClassification {
             WakeClassification::UnattendedUnknown => "Unattended / Network / Background",
         }
     }
+
+    /// For the timeline
+    pub fn text(self) -> &'static str {
+        match self {
+            WakeClassification::UserInput => "keyboard, mouse or power button",
+            WakeClassification::ScheduledTimer => "the time you set",
+            WakeClassification::UnattendedUnknown => "the network or the system, nobody was there",
+        }
+    }
 }
 
 /// Transparent structured blocker row exposed in GUI, Block History, and `/api/status` (§6 & §8).

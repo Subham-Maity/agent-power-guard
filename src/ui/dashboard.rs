@@ -28,6 +28,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
     });
     now(ui, s);
     modes(ui, s);
+    super::usb_card::card_on_dashboard(ui, s, &mut local.usb);
     graphs(ui, s);
     programs(ui, s);
     hold_still(ui, &mut local.insights_place);

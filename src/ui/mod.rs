@@ -15,6 +15,7 @@ mod selftest;
 mod theme;
 mod timing;
 mod tools;
+mod usb_card;
 mod watt;
 
 use crate::*;
@@ -30,7 +31,8 @@ pub struct Local {
     tool_message: Option<(usize, Result<String, String>)>,
     new_ignored: String,
     new_wake: String,
-    history_days: u64,
+    history: history::View,
+    usb: usb_card::View,
     own_currency: bool,
     insights: insights::View,
     /// How far down the dashboard they begin
@@ -193,13 +195,14 @@ fn bring_to_front(ctx: &egui::Context) {
 
 /// Not on this thread: Windows only returns from this after the PC has woken up again.
 fn sleep_soon() {
-    std::thread::spawn(sleep_now);
+    std::thread::spawn(|| sleep_because("You clicked \"Sleep now\""));
 }
 
 /// A moment later, because letting go of the mouse button would turn the screen on again.
 fn screen_off_soon() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(800));
+        story::will_go_dark("You clicked \"Screen off\"");
         display::turn_off_now();
     });
 }
@@ -213,6 +216,7 @@ fn leave(s: &mut SharedState) {
     release_system_settings(s);
     s.config.save();
     s.usage.save();
+    s.story.save();
     std::process::exit(0);
 }
 
@@ -372,10 +376,7 @@ impl AgentPowerGuardApp {
         Self {
             state,
             tray,
-            local: Local {
-                history_days: 7,
-                ..Default::default()
-            },
+            local: Local::default(),
             was_minimized: false,
             dark: None,
         }

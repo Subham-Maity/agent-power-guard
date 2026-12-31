@@ -76,7 +76,8 @@ cargo install --git https://github.com/Subham-Maity/agent-power-guard
 |---|---|
 | `config.json` | Your settings |
 | `api_token.txt` | The key for the phone and for scripts |
-| `block_history.jsonl` | What kept the PC awake |
+| `timeline.jsonl`, `timeline_now.json` | The timeline of the history |
+| `block_history.jsonl` | What kept the PC awake, for the suggestions under Ignored programs |
 | `energy_history.json` | Savings |
 | `usage.jsonl`, `usage_now.json` | What programs used, for the insights |
 

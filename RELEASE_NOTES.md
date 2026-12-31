@@ -1,20 +1,21 @@
-The dashboard now shows what your PC and its programs really do, from one day to a whole year.
+See on a timeline what your PC did and why it went to sleep. And bring stuck lights or a stuck mouse back without a restart.
 
-### Insights, at the bottom of the dashboard
+### A timeline instead of a table
 
-- **Which programs use the most:** processor, memory, read and written, and how long each one kept the PC awake. Click a program for all its numbers and its own chart.
-- **When the PC was on:** with you, working without you, or on for nothing.
-- **How busy it was:** processor, memory, graphics card, disk and network, by hour, day or month.
-- **Your usual week:** the busy hours of each weekday.
-- **Worth knowing:** short findings with a button to act on them.
-- **Day, 7 days, 30 days or a year,** and back to earlier ones.
+- **Every minute has a colour:** you were here, awake for a job, awake for nothing, or asleep. Below it is when the screen was off, what kept the PC awake and which programs were busy.
+- **Hour, day, 7 days, month or year.** Click a month to open it, then a day, then zoom into an hour.
+- **Every time you were away, step by step:** when you left, what was running and for how long, why the screen went off, why the PC slept, and what woke it up.
+- **The half hour before each sleep:** how busy the processor was and which programs ran.
 
-Recording starts when you install this version, so the charts fill up from now on. Only names and numbers are stored, only on your PC. You can switch it off or delete it.
+Your history from the older version is taken over, as far as it was recorded. The details fill up from now on, stay for 31 days, and the timeline itself for more than a year.
 
-### Fixed
+### Restart USB, on the dashboard
 
-- **Savings showed ₹90.00 although everything was deleted.** The currency sign was "₹9", so 0.00 looked like 90.00. Numbers in the currency sign are now removed, also from settings that were already saved.
-- The field for your own currency sign only appears when you choose **Own sign**.
+Case lights frozen after sleep? Mouse, headset or camera not reacting? **Restart USB** unplugs and plugs in the devices by software, so you do not have to restart the PC.
+
+- You see every device first and choose which ones to restart.
+- **Drives and phones are never touched**, so no file gets damaged.
+- Your system asks for permission each time. For Windows and Linux.
 
 ### Download
 

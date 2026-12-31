@@ -17,6 +17,7 @@
 - No telemetry. The app talks to the message services you set up, to GitHub if you allow updates, and to the model you choose for suggestions.
 - Settings, history and keys are stored only on your PC. See [where data is stored](docs/INSTALLATION.md#where-data-is-stored).
 - The insights record the names of programs and how much they use, hour by hour, for about a year. No window titles, files or web pages. You can switch this off or delete it on the dashboard.
+- The timeline records when you used the PC, which programs kept it awake or were busy, and when it slept. You can switch this off or delete it under **History**.
 - Of agent sessions, only the time of the last change is read, never the text. Connected tools send the name of the event, a session number and the number of their process.
 - **Connect** adds one entry to the settings file of a tool and keeps a copy of the old file. **Disconnect** takes only that entry out.
 
@@ -24,4 +25,4 @@
 
 All files are built from this repository by GitHub Actions. `SHA256SUMS.txt` in every release has the checksums. The files are not signed with a paid certificate.
 
-The app runs as a normal user and does not ask for administrator rights.
+The app runs as a normal user. Only **Restart USB** needs administrator rights, and your system asks you each time. For that moment, the same program is started once more, looks at the devices again by itself, restarts the ones you chose and ends. It refuses drives, phones and battery backups whatever it is told. It cannot be started from the web page or the phone.
