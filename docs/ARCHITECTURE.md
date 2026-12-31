@@ -63,6 +63,8 @@ Signals that can go wrong end by themselves:
 │   ├── agents.rs              connecting coding tools
 │   ├── reports.rs             what agents report, and for how long it counts
 │   ├── usage.rs               what programs used, hour by hour, and the insights
+│   ├── story.rs               the timeline: what happened when, and why it slept
+│   ├── usb.rs                 "Restart USB", with the rules for what is never touched
 │   ├── advisor.rs             which programs could be ignored
 │   ├── display.rs             is the screen on, turning it off, the system's screen timer
 │   ├── diag.rs                self-test

@@ -24,6 +24,21 @@ Every page of Agent Power Guard, from top to bottom of the sidebar. For an overv
 
 - **Performance** shows the last 5 minutes. From the dashed line on, it counts as busy. The graphics card is only shown and never keeps the PC awake.
 
+### Restart USB
+
+![Restart USB](assets/screenshots/usb.png)
+
+For case lights, a mouse, a headset or a camera that **hangs after sleep**. The devices are unplugged and plugged in again by software, so you do not have to restart the PC.
+
+1. Finish calls, recordings and prints, and close your lighting program.
+2. Click **Restart USB** and look at the list. Switch off what should stay connected.
+3. Click **Restart**, and allow it when your system asks. Each device goes off and comes back within a few seconds, one after the other.
+4. For lights: open your lighting program and click **Apply** once.
+
+- **Drives, phones and battery backups are never touched**, so no file gets damaged.
+- **Network adapters** are off in the list, because your internet would drop for a moment.
+- Use it only when something hangs. If a device does not come back, unplug it once by hand. For lights inside the case, shut down, switch the power off for half a minute and start again.
+
 ### Insights
 
 ![Insights](assets/screenshots/insights.png)
@@ -57,7 +72,26 @@ A new song does not count as you, because players start the next one by themselv
 
 ![History](assets/screenshots/history.png)
 
-What kept the PC awake while you were away: which program, how often and how long. Copy it as a table or as JSON. It is stored only on your PC.
+Everything your PC did, on a timeline. Choose **Hour**, **Day**, **7 days**, **Month** or **Year**, and go back with **Earlier**.
+
+| Colour | Meaning |
+|---|---|
+| Blue | You were here |
+| Orange | Nobody was there, and a job kept the PC awake |
+| Pink | Nobody was there and nothing was running |
+| Empty frame | Asleep |
+| Nothing | The PC or the app was off |
+
+- **An hour or a day** also shows when the screen was off, what kept the PC awake and which programs were busy. Point at a part to read the details. Click it to see why.
+- **7 days and a month** have one line per day. Click a day to open it.
+
+![A month](assets/screenshots/history-month.png)
+
+- **Every time you were away, and why:** click a line to see it step by step. When you left, what was running and for how long, why the screen went off, why the PC slept, and what woke it up. Below it is the half hour before the sleep: how busy the processor was and which programs ran.
+
+![Step by step](assets/screenshots/history-steps.png)
+
+Names and times are stored only on your PC. The details stay for 31 days, the timeline for up to 400 days. You choose how long at the bottom, and you can delete it there.
 
 ## Savings
 

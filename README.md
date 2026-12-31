@@ -127,7 +127,25 @@ Want to see it before you trust it? Click **Try it: 15 seconds** under **When to
 ### Shows what you save
 
 - **Electricity, money and CO₂** for every hour the screen was off and the PC slept, with your own price.
-- **History:** what kept the PC awake while you were away, and for how long.
+
+### Tells you why it slept
+
+- **A timeline of your PC:** when you were there, what kept it awake, when the screen went off and when it slept. By hour, day, week, month or year.
+- **The whole story, step by step:** "Claude Code worked for 34 minutes, then nothing was running, then the PC slept". Click any moment to see it.
+- **What ran just before:** the busiest programs of the half hour before each sleep.
+
+<div align="center">
+<img src="assets/screenshots/history.png" alt="Timeline of a day: who was there, what kept the PC awake, when it slept and why" width="760" />
+</div>
+
+### Fixes what hangs after sleep
+
+- **Restart USB:** case lights, a mouse, a headset or a camera that stopped reacting come back in seconds, without restarting the PC (Windows and Linux).
+- **Safe by design:** you choose the devices, and drives and phones are never touched.
+
+<div align="center">
+<img src="assets/screenshots/usb.png" alt="Restart USB: a list of devices to restart, with the drive protected" width="620" />
+</div>
 
 ### Works from the sofa
 
@@ -137,9 +155,9 @@ Want to see it before you trust it? Click **Try it: 15 seconds** under **When to
 
 ## Screenshots
 
-| History | Savings |
+| A month in the history | Savings |
 |---|---|
-| <img src="assets/screenshots/history.png" alt="History page: which programs kept the PC awake and for how long" /> | <img src="assets/screenshots/savings.png" alt="Savings page: electricity, money and CO2 saved per day" /> |
+| <img src="assets/screenshots/history-month.png" alt="Timeline of a month with one line per day" /> | <img src="assets/screenshots/savings.png" alt="Savings page: electricity, money and CO2 saved per day" /> |
 | **Ignored programs** | **What keeps it awake** |
 | <img src="assets/screenshots/ignored.png" alt="Ignored programs page with suggestions from the history" /> | <img src="assets/screenshots/rules.png" alt="Settings for jobs, downloads, calls, films and music" /> |
 | **When to sleep** | **On the phone** |
@@ -199,9 +217,15 @@ There is no telemetry. It only talks to the message services you set up, to GitH
 </details>
 
 <details>
+<summary><strong>My RGB lights, mouse or headset hang after sleep. What can I do?</strong></summary>
+
+Click **Restart USB** on the dashboard. It unplugs and plugs in the devices by software. For lights, open your lighting program afterwards and click **Apply** once.
+</details>
+
+<details>
 <summary><strong>The PC does not sleep. How do I find out why?</strong></summary>
 
-Read the first sentence on the dashboard: it names the reason. **History** shows what it was while you were away, and the **Self-test** checks your PC step by step. More in [troubleshooting](docs/INSTALLATION.md#troubleshooting).
+Read the first sentence on the dashboard: it names the reason. **History** shows step by step what it was while you were away, and the **Self-test** checks your PC step by step. More in [troubleshooting](docs/INSTALLATION.md#troubleshooting).
 </details>
 
 ## Documentation
