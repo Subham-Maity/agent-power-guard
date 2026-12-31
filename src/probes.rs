@@ -8,10 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sysinfo::{Networks, System};
 
+use crate::fade::{Fader, Volume};
 use crate::intent::{
     MediaSessionSnapshot, PowerRequestOwner, PowerRequestSnapshot, WakeClassification,
 };
-use crate::jobs::{find_rule, JobKind, RunningJob};
+use crate::jobs::{find_rule, is_recorder, JobKind, RunningJob, RECORDING_KBPS};
 use crate::signal::{MicSignalClassifier, MicSignalState, ProbeHealth};
 
 #[cfg(windows)]
@@ -65,6 +66,18 @@ impl WakeLockController {
                     let (lock, cvar) = &*worker;
                     let mut guard = lock.lock().unwrap();
                     while guard.0 == current && !guard.1 {
+                        #[cfg(windows)]
+                        if current == WakeHold::PcAndScreen {
+                            // Starts the screen timer again and again. A lasting request would
+                            // look like a video of someone else (see `screen_requested`).
+                            unsafe {
+                                windows_sys::Win32::System::Power::SetThreadExecutionState(
+                                    windows_sys::Win32::System::Power::ES_DISPLAY_REQUIRED,
+                                );
+                            }
+                            guard = cvar.wait_timeout(guard, Duration::from_secs(20)).unwrap().0;
+                            continue;
+                        }
                         guard = cvar.wait(guard).unwrap();
                     }
                     (guard.0, guard.1)
@@ -91,14 +104,12 @@ impl WakeLockController {
                     #[cfg(windows)]
                     unsafe {
                         use windows_sys::Win32::System::Power::{
-                            SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
-                            ES_SYSTEM_REQUIRED,
+                            SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
                         };
                         SetThreadExecutionState(match desired {
                             WakeHold::None => ES_CONTINUOUS,
-                            WakeHold::Pc => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
-                            WakeHold::PcAndScreen => {
-                                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                            WakeHold::Pc | WakeHold::PcAndScreen => {
+                                ES_CONTINUOUS | ES_SYSTEM_REQUIRED
                             }
                         });
                     }
@@ -755,28 +766,18 @@ pub fn query_os_power_requests_once() -> PowerRequestSnapshot {
     {
         if let Ok(out) = Command::new("pmset").args(["-g", "assertions"]).output() {
             let text = String::from_utf8_lossy(&out.stdout);
-            let mut owners = Vec::new();
-            let mut display_active = false;
-            for line in text.lines() {
-                if line.contains("PreventUserIdleDisplaySleep") && line.contains("named:") {
-                    display_active = true;
-                    let name = line
-                        .split("named:")
-                        .nth(1)
-                        .unwrap_or("macOS Assertion")
-                        .trim()
-                        .trim_matches('"')
-                        .to_string();
-                    owners.push(PowerRequestOwner {
-                        category: "DISPLAY".to_string(),
-                        caller_type: "PROCESS".to_string(),
-                        name,
-                    });
-                }
-            }
+            let owners: Vec<PowerRequestOwner> = parse_mac_assertions(&text, std::process::id())
+                .screen
+                .into_iter()
+                .map(|name| PowerRequestOwner {
+                    category: "DISPLAY".to_string(),
+                    caller_type: "PROCESS".to_string(),
+                    name,
+                })
+                .collect();
             return PowerRequestSnapshot {
                 health: ProbeHealth::Available,
-                display_active,
+                display_active: !owners.is_empty(),
                 system_active: false,
                 owners,
             };
@@ -798,6 +799,136 @@ pub fn query_os_power_requests_once() -> PowerRequestSnapshot {
     }
 }
 
+/// What `pmset -g assertions` says on a Mac.
+#[derive(Debug, Default, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct MacAssertions {
+    /// Programs that keep the screen on.
+    pub screen: Vec<String>,
+    /// Programs that play sound.
+    pub sound: Vec<u32>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_mac_assertions(text: &str, own_pid: u32) -> MacAssertions {
+    let mut found = MacAssertions::default();
+    let mut lines = text.lines().map(str::trim).peekable();
+    while let Some(line) = lines.next() {
+        // pid 512(Google Chrome): [0x0001] 00:01:02 PreventUserIdleDisplaySleep named: "..."
+        let Some((name, rest)) = line
+            .strip_prefix("pid ")
+            .and_then(|l| l.split_once('('))
+            .and_then(|(_, l)| l.split_once("): "))
+        else {
+            continue;
+        };
+        // The lines below it say for whom it is.
+        let mut for_pid = None;
+        while let Some(more) = lines.next_if(|l| !l.starts_with("pid ")) {
+            if more.contains("PID: ") || more.contains("Process ID ") {
+                for_pid = more
+                    .split(|c: char| !c.is_ascii_digit())
+                    .find_map(|n| n.parse::<u32>().ok());
+            }
+        }
+        if name == "coreaudiod" && rest.contains("PreventUserIdleSystemSleep") {
+            found.sound.extend(for_pid);
+        } else if rest.contains("PreventUserIdleDisplaySleep") && for_pid != Some(own_pid) {
+            found.screen.push(name.to_string());
+        }
+    }
+    found
+}
+
+/// The programs that play sound, from `pactl list sink-inputs`. Paused ones stay in that list.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_sink_inputs(text: &str) -> Vec<String> {
+    text.split("Sink Input #")
+        .skip(1)
+        .filter(|input| !input.contains("Corked: yes"))
+        .map(|input| {
+            let value = |key: &str| {
+                input.lines().find_map(|l| {
+                    let v = l.trim().strip_prefix(key)?.trim_start().strip_prefix('=')?;
+                    Some(v.trim().trim_matches('"').to_string())
+                })
+            };
+            value("application.process.binary")
+                .or_else(|| value("application.name"))
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "PulseAudio Stream".to_string())
+        })
+        .collect()
+}
+
+/// Sound without a loudness: only who is playing.
+#[cfg(not(windows))]
+fn sound_from(apps: Vec<String>) -> MediaSessionSnapshot {
+    let is_browser = |a: &String| crate::intent::is_browser_process(a);
+    MediaSessionSnapshot {
+        render_active: !apps.is_empty(),
+        // A video in the browser says more about the screen than music next to it.
+        render_app: apps
+            .iter()
+            .find(|a| crate::intent::is_video_app(a))
+            .or(apps.first())
+            .cloned()
+            .unwrap_or_default(),
+        browser_audio_active: apps.iter().any(is_browser),
+        audible_apps: apps,
+        ..Default::default()
+    }
+}
+
+/// Whether some program asks for the screen. Works without administrator rights, but does not
+/// say which program it is.
+pub fn screen_requested() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Power::{
+            CallNtPowerInformation, SystemExecutionState, ES_DISPLAY_REQUIRED,
+        };
+        let mut state = 0u32;
+        let result = unsafe {
+            CallNtPowerInformation(
+                SystemExecutionState,
+                std::ptr::null(),
+                0,
+                (&raw mut state).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        (result == 0).then_some(state & ES_DISPLAY_REQUIRED != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Whether a program fills the whole screen: a game, a film or slides.
+pub fn full_screen() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{
+            SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+        };
+        let mut state = 0;
+        let ok = unsafe { SHQueryUserNotificationState(&mut state) } == 0;
+        ok && [
+            QUNS_BUSY,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            QUNS_PRESENTATION_MODE,
+        ]
+        .contains(&state)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 // ============================================================================
 // 6. Audio Render / Capture / SMTC COM+WinRT Worker Thread (§5.3, §5.4, §5.8)
 // ============================================================================
@@ -811,12 +942,15 @@ pub struct AudioMediaReading {
     pub capture_health: ProbeHealth,
 }
 
-pub fn start_audio_media_worker() -> Arc<Mutex<AudioMediaReading>> {
+pub fn start_audio_media_worker(
+    faded_volumes: std::path::PathBuf,
+) -> Arc<Mutex<AudioMediaReading>> {
     let shared = Arc::new(Mutex::new(AudioMediaReading::default()));
     let cloned = Arc::clone(&shared);
 
     std::thread::spawn(move || {
         let mut mic_classifier = MicSignalClassifier::default();
+        let mut fader = Fader::new(faded_volumes);
 
         #[cfg(windows)]
         {
@@ -829,8 +963,8 @@ pub fn start_audio_media_worker() -> Arc<Mutex<AudioMediaReading>> {
             use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
             use windows::Win32::Media::Audio::{
                 eCapture, eConsole, eRender, AudioSessionStateActive, DigitalAudioDisplayDevice,
-                IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
-                MMDeviceEnumerator,
+                IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+                ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
             };
             use windows::Win32::System::Com::StructuredStorage::{
                 PropVariantClear, PropVariantToUInt32,
@@ -876,88 +1010,119 @@ pub fn start_audio_media_worker() -> Arc<Mutex<AudioMediaReading>> {
 
                 match enum_res {
                     Ok(enumerator) => {
-                        // 1. Default Render Endpoint (§5.3 + §5.8 FormFactor)
-                        if let Ok(render_dev) =
-                            unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-                        {
-                            // Check if monitor / HDMI / DisplayPort speaker (§5.8)
-                            if let Ok(store) = unsafe { render_dev.OpenPropertyStore(STGM_READ) } {
-                                if let Ok(mut pv) =
-                                    unsafe { store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR) }
-                                {
-                                    let ff = unsafe { PropVariantToUInt32(&pv) }.unwrap_or(0);
-                                    let _ = unsafe { PropVariantClear(&mut pv) };
-                                    if ff == (DigitalAudioDisplayDevice.0 as u32) {
-                                        snap.monitor_speaker_active = true;
-                                    }
-                                }
+                        // 1. Every output, because a headset or a second screen need not be
+                        // the default one
+                        let outputs: Vec<IMMDevice> = unsafe {
+                            enumerator
+                                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                                .and_then(|list| {
+                                    let n = list.GetCount()?;
+                                    Ok((0..n).filter_map(|i| list.Item(i).ok()).collect())
+                                })
+                                .unwrap_or_default()
+                        };
+                        let mut best_peak = 0.0f32;
+                        let mut volumes: Vec<(Volume, ISimpleAudioVolume)> = Vec::new();
+                        for output in &outputs {
+                            let peak = unsafe {
+                                output
+                                    .Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
+                                    .and_then(|m| m.GetPeakValue())
+                            }
+                            .unwrap_or(0.0);
+                            snap.render_peak = snap.render_peak.max(peak);
+                            let is_heard = peak > 0.002;
+                            snap.render_active |= is_heard;
+                            if !is_heard && fader.is_resting() {
+                                continue;
                             }
 
-                            if let Ok(meter) = unsafe {
-                                render_dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None)
-                            } {
-                                if let Ok(peak) = unsafe { meter.GetPeakValue() } {
-                                    snap.render_peak = peak;
-                                    if peak > 0.002 {
-                                        snap.render_active = true;
-                                    }
-                                }
-                            }
-
-                            // Per-session render mapping (PID, session_instance, browser audio)
-                            if let Ok(mgr) = unsafe {
-                                render_dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
-                            } {
-                                if let Ok(sess_enum) = unsafe { mgr.GetSessionEnumerator() } {
-                                    let count = unsafe { sess_enum.GetCount() }.unwrap_or(0);
-                                    let mut best_peak = 0.0f32;
-                                    for i in 0..count {
-                                        if let Ok(ctrl) = unsafe { sess_enum.GetSession(i) } {
-                                            let st = unsafe { ctrl.GetState() };
-                                            if st == Ok(AudioSessionStateActive) {
-                                                let s_peak = ctrl
-                                                    .cast::<IAudioMeterInformation>()
-                                                    .ok()
-                                                    .and_then(|m| unsafe { m.GetPeakValue() }.ok())
-                                                    .unwrap_or(0.0);
-                                                if s_peak > 0.002 {
-                                                    if let Ok(c2) =
-                                                        ctrl.cast::<IAudioSessionControl2>()
-                                                    {
-                                                        let pid = unsafe { c2.GetProcessId() }
-                                                            .unwrap_or(0);
-                                                        if pid > 0 {
-                                                            active_audio_pids.push(pid);
-                                                            let exe = pid_exe_name_win(pid);
-                                                            snap.audible_apps.push(exe.clone());
-                                                            if crate::intent::is_browser_process(
-                                                                &exe,
-                                                            ) {
-                                                                snap.browser_audio_active = true;
-                                                            }
-                                                            if s_peak > best_peak {
-                                                                best_peak = s_peak;
-                                                                snap.render_app = exe.clone();
-                                                                let inst = unsafe {
-                                                                    c2.GetSessionInstanceIdentifier(
-                                                                    )
-                                                                }
-                                                                .map(|p| unsafe { pwstr_free(p) })
-                                                                .unwrap_or_default();
-                                                                if snap.session_key.is_empty() {
-                                                                    snap.session_key = format!(
-                                                                        "render::{}::{}",
-                                                                        exe.to_lowercase(),
-                                                                        inst
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                            // Speakers inside the screen go off together with it
+                            if is_heard {
+                                if let Ok(store) = unsafe { output.OpenPropertyStore(STGM_READ) } {
+                                    if let Ok(mut pv) =
+                                        unsafe { store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR) }
+                                    {
+                                        let ff = unsafe { PropVariantToUInt32(&pv) }.unwrap_or(0);
+                                        let _ = unsafe { PropVariantClear(&mut pv) };
+                                        if ff == (DigitalAudioDisplayDevice.0 as u32) {
+                                            snap.monitor_speaker_active = true;
                                         }
                                     }
+                                }
+                            }
+
+                            // Who is playing
+                            let sessions = unsafe {
+                                output
+                                    .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
+                                    .and_then(|m| m.GetSessionEnumerator())
+                            };
+                            let Ok(sessions) = sessions else { continue };
+                            for i in 0..unsafe { sessions.GetCount() }.unwrap_or(0) {
+                                let Ok(ctrl) = (unsafe { sessions.GetSession(i) }) else {
+                                    continue;
+                                };
+                                let Ok(c2) = ctrl.cast::<IAudioSessionControl2>() else {
+                                    continue;
+                                };
+                                let pid = unsafe { c2.GetProcessId() }.unwrap_or(0);
+                                if pid == 0 {
+                                    continue; // the sounds of Windows itself
+                                }
+                                let active =
+                                    unsafe { ctrl.GetState() } == Ok(AudioSessionStateActive);
+                                let s_peak = if active {
+                                    ctrl.cast::<IAudioMeterInformation>()
+                                        .and_then(|m| unsafe { m.GetPeakValue() })
+                                        .unwrap_or(0.0)
+                                } else {
+                                    0.0
+                                };
+                                if !fader.is_resting() {
+                                    if let Ok(volume) = ctrl.cast::<ISimpleAudioVolume>() {
+                                        let id = unsafe { c2.GetSessionIdentifier() }
+                                            .map(|p| unsafe { pwstr_free(p) })
+                                            .unwrap_or_default();
+                                        let level = unsafe { volume.GetMasterVolume() };
+                                        if let (false, Ok(level)) = (id.is_empty(), level) {
+                                            let now = Volume {
+                                                id,
+                                                level,
+                                                playing: active,
+                                            };
+                                            volumes.push((now, volume));
+                                        }
+                                    }
+                                }
+                                if s_peak <= 0.002 {
+                                    continue;
+                                }
+                                active_audio_pids.push(pid);
+                                let exe = pid_exe_name_win(pid);
+                                snap.audible_apps.push(exe.clone());
+                                if crate::intent::is_browser_process(&exe) {
+                                    snap.browser_audio_active = true;
+                                }
+                                if s_peak > best_peak {
+                                    best_peak = s_peak;
+                                    snap.render_app = exe;
+                                }
+                            }
+                        }
+                        if !fader.is_resting() {
+                            // A program can have several sounds under one name
+                            let mut seen: Vec<Volume> = Vec::new();
+                            for (v, _) in &volumes {
+                                match seen.iter_mut().find(|s| s.id == v.id) {
+                                    Some(s) => s.playing |= v.playing,
+                                    None => seen.push(v.clone()),
+                                }
+                            }
+                            for (id, level) in fader.tick(&seen) {
+                                for (_, volume) in volumes.iter().filter(|(v, _)| v.id == id) {
+                                    let _ =
+                                        unsafe { volume.SetMasterVolume(level, std::ptr::null()) };
                                 }
                             }
                         }
@@ -1023,9 +1188,6 @@ pub fn start_audio_media_worker() -> Arc<Mutex<AudioMediaReading>> {
                                             snap.smtc_playing = true;
                                             snap.smtc_app = app_id.clone();
                                             snap.smtc_title = title;
-                                            // Key strictly on app identity, NEVER title (§5.3)!
-                                            snap.session_key =
-                                                format!("smtc::{}", app_id.to_lowercase());
                                             break;
                                         } else if pb
                                             == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused
@@ -1063,26 +1225,16 @@ pub fn start_audio_media_worker() -> Arc<Mutex<AudioMediaReading>> {
             loop {
                 #[cfg(target_os = "linux")]
                 let reading = {
-                    let render_active = Command::new("pactl")
-                        .args(["list", "short", "sink-inputs"])
+                    let apps = Command::new("pactl")
+                        .args(["list", "sink-inputs"])
+                        .env("LC_ALL", "C")
                         .output()
-                        .map(|o| o.status.success() && !o.stdout.is_empty())
-                        .unwrap_or(false);
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| parse_sink_inputs(&String::from_utf8_lossy(&o.stdout)))
+                        .unwrap_or_default();
                     AudioMediaReading {
-                        media: MediaSessionSnapshot {
-                            render_active,
-                            render_app: if render_active {
-                                "PulseAudio Stream".to_string()
-                            } else {
-                                String::new()
-                            },
-                            session_key: if render_active {
-                                "linux::pulseaudio".to_string()
-                            } else {
-                                String::new()
-                            },
-                            ..Default::default()
-                        },
+                        media: sound_from(apps),
                         capture_signal: mic_classifier.observe(0.0),
                         capture_health: ProbeHealth::Available,
                         ..Default::default()
@@ -1091,13 +1243,27 @@ pub fn start_audio_media_worker() -> Arc<Mutex<AudioMediaReading>> {
                 #[cfg(not(target_os = "linux"))]
                 let reading = {
                     let _ = mic_classifier.observe(0.0);
+                    let apps = Command::new("pmset")
+                        .args(["-g", "assertions"])
+                        .output()
+                        .map(|o| {
+                            let text = String::from_utf8_lossy(&o.stdout);
+                            parse_mac_assertions(&text, std::process::id()).sound
+                        })
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|pid| {
+                            let out = Command::new("ps")
+                                .args(["-p", &pid.to_string(), "-o", "comm="])
+                                .output()
+                                .ok()?;
+                            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                            path.rsplit('/').next().map(str::to_string)
+                        })
+                        .filter(|name| !name.is_empty())
+                        .collect();
                     AudioMediaReading {
-                        media: MediaSessionSnapshot {
-                            health: ProbeHealth::Unavailable(
-                                "Media session probe not supported on this OS".to_string(),
-                            ),
-                            ..Default::default()
-                        },
+                        media: sound_from(apps),
                         capture_health: ProbeHealth::Unavailable(
                             "Capture meter probe not supported on this OS".to_string(),
                         ),
@@ -1107,6 +1273,18 @@ pub fn start_audio_media_worker() -> Arc<Mutex<AudioMediaReading>> {
 
                 if let Ok(mut g) = cloned.lock() {
                     *g = reading;
+                }
+                if !fader.is_resting() {
+                    if let Some(level) = crate::fade::system_volume() {
+                        let now = Volume {
+                            id: "system".to_string(),
+                            level,
+                            playing: true,
+                        };
+                        for (_, level) in fader.tick(&[now]) {
+                            crate::fade::set_system_volume(level);
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -1155,6 +1333,8 @@ pub struct EnrichedProcessSummary {
     pub max_agent_cpu: f32,
     pub max_agent_proc: String,
     pub running_job: Option<RunningJob>,
+    /// A screen recorder that is writing its file.
+    pub recording: Option<String>,
     pub max_dl_kbps: f32,
     pub max_dl_proc: String,
     pub attributed_disk_kbps: f32,
@@ -1383,6 +1563,7 @@ pub fn sample_processes_enriched(
     let mut max_agent_cpu = 0.0f32;
     let mut max_agent_proc = "None".to_string();
     let mut running_job: Option<RunningJob> = None;
+    let mut recording: Option<String> = None;
     let mut max_dl_kbps = 0.0f32;
     let mut max_dl_proc = "None".to_string();
     let mut attributed_disk_kbps = 0.0f32;
@@ -1431,6 +1612,10 @@ pub fn sample_processes_enriched(
                     n.raw_name.clone()
                 };
             }
+        }
+
+        if is_recorder(&n.lower) && n.disk_kbps >= RECORDING_KBPS {
+            recording = Some(n.raw_name.clone());
         }
 
         // Known jobs, by what the program is and whether it is doing something
@@ -1507,6 +1692,7 @@ pub fn sample_processes_enriched(
         max_agent_cpu,
         max_agent_proc,
         running_job,
+        recording,
         max_dl_kbps,
         max_dl_proc,
         attributed_disk_kbps,
@@ -1568,6 +1754,43 @@ mod tests {
         assert!(is_ipc_browser_or_helper("chrome.exe"));
         assert!(!is_ipc_browser_or_helper("cargo.exe"));
         assert!(!is_ipc_browser_or_helper("rustc.exe"));
+    }
+
+    #[test]
+    fn mac_requests_name_the_program_and_leave_out_this_app() {
+        let text = r#"
+Listed by owning process:
+   pid 512(Google Chrome): [0x01] 00:01:02 PreventUserIdleDisplaySleep named: "Video Wake Lock"
+   pid 189(coreaudiod): [0x02] 00:12:08 PreventUserIdleSystemSleep named: "com.apple.audio.preventuseridlesleep"
+	Created for PID: 733.
+   pid 900(caffeinate): [0x03] 00:00:08 PreventUserIdleDisplaySleep named: "caffeinate command-line tool"
+	Details: caffeinate asserting on behalf of Process ID 4242
+	Localized=THE CAFFEINATE TOOL IS PREVENTING SLEEP.
+"#;
+        let found = parse_mac_assertions(text, 4242);
+        assert_eq!(found.screen, ["Google Chrome"]);
+        assert_eq!(found.sound, [733]);
+        // Someone else's caffeinate counts.
+        assert_eq!(parse_mac_assertions(text, 1).screen.len(), 2);
+    }
+
+    #[test]
+    fn paused_linux_players_are_silent() {
+        let text = r#"Sink Input #12
+	Driver: protocol-native.c
+	Corked: yes
+	Properties:
+		application.name = "VLC media player"
+		application.process.binary = "vlc"
+
+Sink Input #13
+	Corked: no
+	Properties:
+		application.name = "Spotify"
+		application.process.binary = "spotify"
+"#;
+        assert_eq!(parse_sink_inputs(text), ["spotify"]);
+        assert!(parse_sink_inputs("").is_empty());
     }
 
     #[test]

@@ -194,39 +194,14 @@ fn report(ui: &mut egui::Ui, s: &mut SharedState) {
     let t = pal(ui);
     card(ui, |ui| {
         card_title(ui, "Result");
-        let d = &s.diag_session;
-        let unclear = d.external_audio_polluted_baseline;
-        let mut line_for = |ok: bool, yes: &str, no: &str| {
-            let (color, text) = match (unclear, ok) {
-                (true, _) => (
-                    t.accent,
-                    format!("Not clear, because other sound was playing: {}", yes),
-                ),
-                (_, true) => (t.good, yes.to_string()),
-                (_, false) => (t.danger, no.to_string()),
+        for check in s.diag_session.checks() {
+            let (color, text) = match check.passed {
+                Some(true) => (t.good, check.yes.to_string()),
+                Some(false) => (t.danger, check.no.to_string()),
+                None => (t.accent, format!("Not measured: {}", check.about)),
             };
             status_dot(ui, color, &text);
-        };
-        line_for(
-            d.reverse_sleep_blocked_by_guard,
-            "The PC stays awake while a job is running",
-            "The PC would have slept while a job was running",
-        );
-        line_for(
-            d.revert_pressure_verified,
-            "The countdown starts again after the job",
-            "The countdown did not start again after the job",
-        );
-        line_for(
-            d.display_off_simulated_at.is_some(),
-            "The screen would have turned off",
-            "The screen would not have turned off",
-        );
-        line_for(
-            d.sleep_simulated_at.is_some(),
-            "The PC would have gone to sleep",
-            "The PC would not have gone to sleep",
-        );
+        }
     });
     card(ui, |ui| {
         card_title(ui, "What was found");
@@ -236,7 +211,7 @@ fn report(ui: &mut egui::Ui, s: &mut SharedState) {
             }
             let color = match f.severity {
                 DiagSeverity::Critical => t.danger,
-                DiagSeverity::Warning => t.accent,
+                DiagSeverity::Warning | DiagSeverity::Unclear => t.accent,
                 DiagSeverity::Info => t.good,
             };
             ui.horizontal(|ui| {

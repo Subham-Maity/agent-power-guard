@@ -8,11 +8,16 @@ pub mod agents;
 pub mod diag;
 pub mod display;
 pub mod evaluator;
+pub mod fade;
 pub mod intent;
 pub mod jobs;
+pub mod pads;
 pub mod probes;
 pub mod qr;
+pub mod reports;
 pub mod signal;
+#[cfg(test)]
+mod situations;
 pub mod ui;
 pub mod watt_calc;
 
@@ -277,9 +282,12 @@ pub struct AppConfig {
     pub filter_quiet_count: u32,
     pub disk_noise_processes: String,
     pub nic_allowlist_override: String,
-    pub media_prompt_after_secs: u32,
-    pub media_pause_grace_secs: u32,
-    pub media_max_lease_hours: u32,
+    /// How long music and films count without a touch. 0 means as long as they play.
+    pub music_limit_mins: u32,
+    pub video_limit_mins: u32,
+    /// How long to stay awake for an agent that waits for an answer. 0 means until it has one.
+    pub agent_wait_mins: u32,
+    pub notify_on_agent_waiting: bool,
     pub mic_meeting_apps: String,
     pub mic_creative_apps: String,
     pub lease_idle_mins: u32,
@@ -386,9 +394,10 @@ impl Default for AppConfig {
             filter_quiet_count: 2,
             disk_noise_processes: "msmpeng, mpdefendercoreservice, searchindexer, searchprotocolhost, searchfilterhost, tiworker, trustedinstaller, wuauclt, usoclient, svchost, system, registry, smss, csrss, lsass, vssvc, dwm, fontdrvhost, onedrive, dropbox, googledrivefs".to_string(),
             nic_allowlist_override: String::new(),
-            media_prompt_after_secs: 300,
-            media_pause_grace_secs: 60,
-            media_max_lease_hours: 8,
+            music_limit_mins: 120,
+            video_limit_mins: 240,
+            agent_wait_mins: 15,
+            notify_on_agent_waiting: true,
             mic_meeting_apps: "zoom, teams, ms-teams, webex, discord, slack, meet, whatsapp, skype, facetime".to_string(),
             mic_creative_apps: "premiere, resolve, davinci, audacity, ableton, fl64, reaper, cubase, obs, vegas, audition, protools".to_string(),
             lease_idle_mins: 15,
@@ -483,9 +492,8 @@ impl AppConfig {
             low_battery_auto_sleep_enabled: self.low_battery_auto_sleep_enabled,
             low_battery_percent_threshold: self.low_battery_percent_threshold,
 
-            media_prompt_after_secs: self.media_prompt_after_secs,
-            media_pause_grace_secs: self.media_pause_grace_secs,
-            media_max_lease_hours: self.media_max_lease_hours,
+            music_limit_mins: self.music_limit_mins,
+            video_limit_mins: self.video_limit_mins,
 
             mic_meeting_apps: self.mic_meeting_apps.clone(),
             mic_creative_apps: self.mic_creative_apps.clone(),
@@ -893,6 +901,7 @@ pub enum NotificationEvent {
     LeaseEnded { reason: String },
     ZombieLease { reason: String, idle_mins: u64 },
     MediaPrompt { app: String, title: String },
+    AgentWaiting { agent: String },
     PcWoke,
     GuardPausedLong { hours: u32 },
     BestPerfLockedLong { hours: u32 },
@@ -928,18 +937,20 @@ impl NotificationEvent {
                 ),
             ),
             NotificationEvent::MediaPrompt { app, title } => (
-                format!("Agent Power Guard: Media in {}", app),
-                if title.is_empty() {
-                    format!(
-                        "Playback detected in {} while idle. Still watching/listening?",
-                        app
-                    )
-                } else {
-                    format!(
-                        "Playing '{}' in {} while idle. Keep awake or sleep via dashboard.",
-                        title, app
-                    )
-                },
+                "Agent Power Guard: Still listening?".to_string(),
+                format!(
+                    "{} is still playing{}. The sound goes down slowly, and then the PC sleeps.",
+                    jobs::friendly_name(app),
+                    if title.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" '{}'", title)
+                    }
+                ),
+            ),
+            NotificationEvent::AgentWaiting { agent } => (
+                format!("Agent Power Guard: {} is waiting", agent),
+                format!("{} asked you something and waits for your answer.", agent),
             ),
             NotificationEvent::PcWoke => (
                 "Agent Power Guard: System Resumed".to_string(),
@@ -970,6 +981,7 @@ impl NotificationEvent {
             NotificationEvent::LeaseEnded { .. } => "lease_ended",
             NotificationEvent::ZombieLease { .. } => "zombie_lease",
             NotificationEvent::MediaPrompt { .. } => "media_prompt",
+            NotificationEvent::AgentWaiting { .. } => "agent_waiting",
             NotificationEvent::PcWoke => "pc_woke",
             NotificationEvent::GuardPausedLong { .. } => "guard_paused_long",
             NotificationEvent::BestPerfLockedLong { .. } => "best_perf_locked_long",
@@ -1616,8 +1628,10 @@ pub struct SharedState {
     pub media_prompt_active: bool,
     pub media_prompt_app: String,
     pub media_prompt_title: String,
-    pub media_lock_active: bool,
-    pub media_lock_app: String,
+    /// Someone just answered the question by touching the PC.
+    pub media_prompt_answered: bool,
+    /// How much longer playback counts without a touch.
+    pub media_left_secs: Option<u64>,
     pub active_power_owners: Vec<PowerRequestOwner>,
     pub suppressed_browser_request: Option<String>,
     /// Why there is no graphics card reading, if there is none.
@@ -1629,9 +1643,8 @@ pub struct SharedState {
     pub history_mem: VecDeque<f32>,
     pub human_present: bool,
     pub screen_kept_on: bool,
-    /// Agents that reported "started", by session id.
-    pub agent_reports: std::collections::HashMap<String, AgentReport>,
-    pub agent_finished_epoch: u64,
+    /// What coding tools said about their work.
+    pub agent_reports: reports::Reports,
     pub mic_capture_signal_label: String,
     pub mic_capture_peak: f32,
     pub raw_pc_disk_kbps: f32,
@@ -1651,15 +1664,6 @@ pub struct SharedState {
 
     // 120s Automated Diagnostic & Issue Reporter State
     pub diag_session: DiagnosticSession,
-}
-
-/// If "finished" never arrives (the agent crashed or was closed), the report ends by itself.
-const AGENT_REPORT_SECS: u64 = 20 * 60;
-
-#[derive(Debug, Clone)]
-pub struct AgentReport {
-    pub name: String,
-    pub until_epoch: u64,
 }
 
 pub fn now_epoch() -> u64 {
@@ -1802,8 +1806,8 @@ impl SharedState {
             media_prompt_active: false,
             media_prompt_app: String::new(),
             media_prompt_title: String::new(),
-            media_lock_active: false,
-            media_lock_app: String::new(),
+            media_prompt_answered: false,
+            media_left_secs: None,
             active_power_owners: Vec::new(),
             suppressed_browser_request: None,
             gpu_unavailable: None,
@@ -1815,7 +1819,6 @@ impl SharedState {
             human_present: true,
             screen_kept_on: false,
             agent_reports: Default::default(),
-            agent_finished_epoch: 0,
             mic_capture_signal_label: "Dead/Muted".to_string(),
             mic_capture_peak: 0.0,
             raw_pc_disk_kbps: 0.0,
@@ -1885,28 +1888,6 @@ impl SharedState {
         self.set_toast(text);
     }
 
-    pub fn report_agent(&mut self, id: &str, name: &str, working: bool) {
-        let now = now_epoch();
-        if working {
-            // A misbehaving client must not grow this without limit.
-            if self.agent_reports.len() >= 64 {
-                self.agent_reports.retain(|_, r| r.until_epoch > now);
-            }
-            if self.agent_reports.len() < 64 || self.agent_reports.contains_key(id) {
-                self.agent_reports.insert(
-                    id.to_string(),
-                    AgentReport {
-                        name: name.to_string(),
-                        until_epoch: now + AGENT_REPORT_SECS,
-                    },
-                );
-            }
-        } else {
-            self.agent_reports.remove(id);
-            self.agent_finished_epoch = now;
-        }
-    }
-
     /// Stops a program from keeping the PC awake in any way.
     pub fn ignore_app(&mut self, name: &str) {
         let stem = jobs::program_stem(name);
@@ -1956,19 +1937,11 @@ impl SharedState {
             .unwrap_or_default()
             .as_secs();
         let should_sleep = self.eval_state.apply_media_prompt_action(action, now_s);
-        self.media_prompt_active = self.eval_state.media_prompt_active;
-        self.media_lock_active = self.eval_state.media_lock_session_key.is_some();
-        match action {
-            MediaPromptAction::KeepAwake => {
-                self.set_toast("Locked awake for this media playback session.");
-            }
-            MediaPromptAction::Hide => {
-                self.set_toast("Media prompt hidden — playback keeps PC awake until stopped.");
-            }
-            MediaPromptAction::SleepNow => {
-                self.set_toast("Sleeping immediately per media prompt choice.");
-            }
-        }
+        self.media_prompt_active = false;
+        self.set_toast(match action {
+            MediaPromptAction::KeepAwake => "It keeps playing.",
+            MediaPromptAction::SleepNow => "Going to sleep.",
+        });
         should_sleep
     }
 
@@ -2898,7 +2871,7 @@ fn handle_http_client(
                 "live_mem": s.live_mem_pct,
                 "human_present": s.human_present,
                 "timing": s.config.timing_text(),
-                "agents_reporting": s.agent_reports.values().map(|r| r.name.clone()).collect::<Vec<_>>(),
+                "agents_reporting": s.agent_reports.lines(),
                 "live_pc_disk": s.live_pc_disk_kbps,
                 "live_pc_net": s.live_pc_net_kbps,
                 "raw_pc_disk": s.raw_pc_disk_kbps,
@@ -2917,8 +2890,8 @@ fn handle_http_client(
                     "prompt_active": s.media_prompt_active,
                     "app": s.media_prompt_app,
                     "title": s.media_prompt_title,
-                    "lock_active": s.media_lock_active,
-                    "lock_app": s.media_lock_app,
+                    "answered": s.media_prompt_answered,
+                    "left_secs": s.media_left_secs,
                 },
                 "mic_cam": {
                     "mic_active": s.live_mic_active,
@@ -3087,7 +3060,6 @@ fn handle_http_client(
                     "status": "ok",
                     "action": action_str,
                     "prompt_active": s.media_prompt_active,
-                    "media_lock_active": s.media_lock_active,
                     "sleeping": ss,
                 })
                 .to_string();
@@ -3101,7 +3073,7 @@ fn handle_http_client(
             send_http_json(
                 &mut stream,
                 "400 Bad Request",
-                r#"{"error":"invalid_action","message":"Expected keep, sleep, or hide"}"#,
+                r#"{"error":"invalid_action","message":"Expected keep or sleep"}"#,
                 allow_lan,
             );
         }
@@ -3196,16 +3168,21 @@ fn handle_http_client(
         return;
     }
 
-    // Coding tools report "started" and "finished" here (see `agents.rs`).
+    // Coding tools report what they are doing here (see `agents.rs`).
     if path.starts_with("/api/agent?") {
         let id = parse_query_param(path, "id").unwrap_or_else(|| "default".to_string());
         let name = parse_query_param(path, "name").unwrap_or_else(|| "An agent".to_string());
-        let working = parse_query_param(path, "event").as_deref() != Some("finished");
+        let event = parse_query_param(path, "event").unwrap_or_default();
+        let number = |key: &str| parse_query_param(path, key).and_then(|v| v.parse::<u64>().ok());
         let short = |s: &str| s.chars().take(80).collect::<String>();
-        state
-            .lock()
-            .unwrap()
-            .report_agent(&short(&id), &short(&name), working);
+        state.lock().unwrap().agent_reports.receive(
+            now_epoch(),
+            &short(&id),
+            &short(&name),
+            &event,
+            number("secs").unwrap_or(0),
+            number("pid").and_then(|p| u32::try_from(p).ok()),
+        );
         send_http_json(&mut stream, "200 OK", r#"{"status":"ok"}"#, allow_lan);
         return;
     }
@@ -3699,42 +3676,47 @@ fn run_mcp_server() {
                     if tool_name.starts_with("task_") {
                         working = tool_name == "task_started";
                     }
-                    let result_text =
-                        match tool_name {
-                            "task_started" | "task_finished" => send_cli_request(
-                                &agents::agent_path(&client, &session, tool_name == "task_started"),
-                            )
+                    let result_text = match tool_name {
+                        "task_started" | "task_finished" => send_cli_request(&agents::agent_path(
+                            &client,
+                            &session,
+                            if tool_name == "task_started" {
+                                "started"
+                            } else {
+                                "finished"
+                            },
+                        ))
+                        .unwrap_or_else(|e| format!("Error: {}", e)),
+                        "keep_awake" => {
+                            let mins = arguments
+                                .get("minutes")
+                                .and_then(|m| m.as_u64())
+                                .unwrap_or(30);
+                            let reason = arguments
+                                .get("reason")
+                                .and_then(|r| r.as_str())
+                                .unwrap_or("MCP Agent Task");
+                            let path = format!(
+                                "/api/lease?mins={}&reason={}",
+                                mins,
+                                reason.replace(' ', "%20")
+                            );
+                            send_cli_request(&path).unwrap_or_else(|e| format!("Error: {}", e))
+                        }
+                        "release" => send_cli_request("/api/release")
                             .unwrap_or_else(|e| format!("Error: {}", e)),
-                            "keep_awake" => {
-                                let mins = arguments
-                                    .get("minutes")
-                                    .and_then(|m| m.as_u64())
-                                    .unwrap_or(30);
-                                let reason = arguments
-                                    .get("reason")
-                                    .and_then(|r| r.as_str())
-                                    .unwrap_or("MCP Agent Task");
-                                let path = format!(
-                                    "/api/lease?mins={}&reason={}",
-                                    mins,
-                                    reason.replace(' ', "%20")
-                                );
-                                send_cli_request(&path).unwrap_or_else(|e| format!("Error: {}", e))
-                            }
-                            "release" => send_cli_request("/api/release")
-                                .unwrap_or_else(|e| format!("Error: {}", e)),
-                            "status" => send_cli_request("/api/status")
-                                .unwrap_or_else(|e| format!("Error: {}", e)),
-                            "postpone" => {
-                                let mins = arguments
-                                    .get("minutes")
-                                    .and_then(|m| m.as_u64())
-                                    .unwrap_or(15);
-                                let path = format!("/api/postpone?mins={}", mins);
-                                send_cli_request(&path).unwrap_or_else(|e| format!("Error: {}", e))
-                            }
-                            _ => format!("Unknown tool: {}", tool_name),
-                        };
+                        "status" => send_cli_request("/api/status")
+                            .unwrap_or_else(|e| format!("Error: {}", e)),
+                        "postpone" => {
+                            let mins = arguments
+                                .get("minutes")
+                                .and_then(|m| m.as_u64())
+                                .unwrap_or(15);
+                            let path = format!("/api/postpone?mins={}", mins);
+                            send_cli_request(&path).unwrap_or_else(|e| format!("Error: {}", e))
+                        }
+                        _ => format!("Unknown tool: {}", tool_name),
+                    };
 
                     let resp = serde_json::json!({
                         "jsonrpc": "2.0",
@@ -3767,7 +3749,7 @@ fn run_mcp_server() {
     }
     // The tool was closed in the middle of a task.
     if working {
-        let _ = send_cli_request(&agents::agent_path(&client, &session, false));
+        let _ = send_cli_request(&agents::agent_path(&client, &session, "finished"));
     }
 }
 
@@ -4055,7 +4037,10 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
         s.mac_address = get_primary_mac(&nets);
     }
 
-    let audio_media_shared = probes::start_audio_media_worker();
+    let audio_media_shared =
+        probes::start_audio_media_worker(get_config_path().with_file_name("faded_volumes.json"));
+    let mut pads = pads::Pads::default();
+    let mut volume_changed: Option<Instant> = None;
     let power_req_shared = probes::start_power_request_worker();
     let wake_tracker = probes::WakeEventTracker::start();
     let wake_lock = probes::WakeLockController::start();
@@ -4084,7 +4069,15 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             .unwrap_or_default()
             .as_secs();
 
-        let idle_secs = get_idle_seconds();
+        // Someone is here when they use the keyboard, the mouse, a controller or the volume.
+        if fade::someone_changed_the_volume() {
+            volume_changed = Some(Instant::now());
+        }
+        let input_idle = get_idle_seconds();
+        let pad_idle = pads.idle_secs().unwrap_or(u32::MAX);
+        let volume_idle = volume_changed.map_or(u32::MAX, |t| t.elapsed().as_secs() as u32);
+        let idle_secs = input_idle.min(pad_idle).min(volume_idle);
+        let screen_requested = probes::screen_requested();
 
         sys.refresh_cpu_usage();
         sys.refresh_processes_specifics(
@@ -4275,7 +4268,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             s.live_mic_cam_app = mic_cam_app.clone();
             s.mic_capture_peak = audio_reading.capture_peak;
             s.mic_capture_signal_label = audio_reading.capture_signal.label().to_string();
-            s.live_power_display_active = has_active_power_req;
+            s.live_power_display_active = has_active_power_req || screen_requested == Some(true);
             s.live_audio_render_active = audio_reading.media.render_active;
             s.live_audio_render_peak = audio_reading.media.render_peak;
             s.live_audio_render_app = audio_reading.media.render_app.clone();
@@ -4304,13 +4297,20 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             push_history(&mut s.history_mem, mem_pct);
 
             // Agents that said they are working, or wrote to their session a moment ago
-            s.agent_reports.retain(|_, r| r.until_epoch > now_wall);
-            let reporting_agent = match s.agent_reports.len() {
-                0 => None,
-                1 => s.agent_reports.values().next().map(|r| r.name.clone()),
-                n => Some(format!("{} agent sessions", n)),
-            };
-            let finished = s.agent_finished_epoch;
+            let wait_mins = s.config.agent_wait_mins;
+            let last_touch = now_wall.saturating_sub(idle_secs as u64);
+            s.agent_reports
+                .refresh(now_wall, wait_mins, last_touch, |pid| {
+                    sys.processes().contains_key(&sysinfo::Pid::from_u32(pid))
+                });
+            let reporting_agent = s.agent_reports.working();
+            let waiting_agent = s.agent_reports.waiting();
+            if waiting_agent.is_some() && idle_secs >= 60 && s.config.notify_on_agent_waiting {
+                if let Some(agent) = s.agent_reports.tell_waiting() {
+                    send_notification(&s.config, &NotificationEvent::AgentWaiting { agent });
+                }
+            }
+            let finished = s.agent_reports.finished_epoch;
             let agent_session = agent_sessions
                 .lock()
                 .ok()
@@ -4372,7 +4372,13 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 stay_awake_until: s.config.stay_awake_until_epoch_secs,
                 is_laptop: s.detected_specs.is_laptop,
                 running_job: enriched.running_job,
+                recording: enriched.recording,
+                screen_requested,
+                full_screen: probes::full_screen(),
+                pad_in_use: pad_idle < input_idle
+                    && pad_idle < s.config.monitor_timeout_mins.max(1).saturating_mul(60),
                 reporting_agent,
+                waiting_agent,
                 agent_session,
                 top_cpu_proc: enriched
                     .top_processes
@@ -4434,8 +4440,14 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             s.media_prompt_active = decision.media_prompt_active;
             s.media_prompt_app = decision.media_prompt_app;
             s.media_prompt_title = decision.media_prompt_title;
-            s.media_lock_active = decision.media_lock_active;
-            s.media_lock_app = decision.media_lock_app;
+            s.media_prompt_answered = decision.media_prompt_answered;
+            s.media_left_secs = decision.media_left_secs;
+            // The self-test must not change what it measures.
+            fade::set(if s.diag_session.active {
+                0.0
+            } else {
+                decision.sound_fade
+            });
             s.active_power_owners = decision.active_power_owners;
             s.suppressed_browser_request = decision.suppressed_browser_request;
             s.human_present = decision.human_present;
@@ -4611,6 +4623,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             }
 
             if decision.media_prompt_active
+                && !decision.media_prompt_answered
                 && !prev_media_prompt
                 && now_wall >= s.last_media_prompt_notif + 300
             {
@@ -4758,7 +4771,17 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                     s.watt_calc.sleep_watts.clamp(1.0, 15.0)
                 };
 
-                let display_off_condition_met = trigger_monitor_off;
+                let display_off_condition_met = s.operational_mode == OperationalMode::SmartGuard
+                    && s.config.cond8_monitor_timeout_enabled
+                    && !decision.hold_display_on
+                    && !decision.defer_display_off_for_monitor_audio;
+                // Being here is not something that has to be fixed.
+                let work: Vec<String> = s
+                    .structured_blockers
+                    .iter()
+                    .filter(|b| b.condition != 1)
+                    .map(|b| format!("{}: {}", b.name, b.who))
+                    .collect();
                 let sleep_condition_met = trigger_sleep;
 
                 let os_name = if s.detected_specs.os_name.trim().is_empty() {
@@ -4899,16 +4922,18 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                             crate::diag::DisplayRequestAuditState::NotAsserted
                         }
                     }
-                    crate::signal::ProbeHealth::Unavailable(_) => {
-                        crate::diag::DisplayRequestAuditState::UnknownProbeUnavailable
-                    }
+                    crate::signal::ProbeHealth::Unavailable(_) => match screen_requested {
+                        Some(true) => crate::diag::DisplayRequestAuditState::Asserted,
+                        Some(false) => crate::diag::DisplayRequestAuditState::NotAsserted,
+                        None => crate::diag::DisplayRequestAuditState::UnknownProbeUnavailable,
+                    },
                 };
 
                 diag_action = s.diag_session.tick_1s(
                     idle_secs,
                     Some(decision.countdown_secs),
                     &intent_display,
-                    &decision.blockers,
+                    &work,
                     audio_reading.media.render_active,
                     audio_reading.media.render_peak,
                     &audio_reading.media.render_app,
@@ -6938,8 +6963,9 @@ pub fn trigger_spec_fetch_locked(s: &mut SharedState, state: Arc<Mutex<SharedSta
     });
 }
 
-/// Puts the system's own screen timer back. The app is no longer in charge after this.
+/// Puts the volume and the system's own screen timer back. The app is no longer in charge after this.
 pub fn release_system_settings(s: &mut SharedState) {
+    fade::restore_before_exit();
     if let Some((ac, dc)) = s.config.original_display_timeouts.take() {
         display::write_timeouts(ac, dc);
         s.config.save();

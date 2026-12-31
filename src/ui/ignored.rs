@@ -66,6 +66,11 @@ fn list(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
         // Running programs to choose from
         let mut running: Vec<String> = Vec::new();
         for p in s.top_processes.iter().filter(|p| !p.is_ignored) {
+            // Parts of the system itself cannot be ignored in a useful way.
+            let own = p.name.starts_with("agent-power-gua");
+            if own || p.name.starts_with("kworker") {
+                continue;
+            }
             if !running.contains(&p.name) {
                 running.push(p.name.clone());
             }

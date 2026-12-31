@@ -12,6 +12,8 @@
 //     the screen. A film or a call needs both.
 //   * GPU load is never used. The desktop itself keeps the GPU busy, so it says nothing about
 //     whether anyone needs the PC.
+//   * Playback cannot tell whether someone is listening. After a time limit it asks, turns the
+//     sound down slowly, and only then stops counting. Any touch starts the time again.
 //   * One-second spikes are filtered (`SignalFilter`) before they count as work.
 
 use std::collections::HashMap;
@@ -21,7 +23,7 @@ use crate::intent::{
     MediaPromptAction, MediaSessionSnapshot, MicAppCategory, MicCamSnapshot, OperationalMode,
     PowerRequestOwner, PowerRequestSnapshot, UserIntent, WakeClassification,
 };
-use crate::jobs::{friendly_name, RunningJob};
+use crate::jobs::{friendly_name, is_recorder, RunningJob};
 use crate::signal::{
     AdaptiveBaselineSuggester, MicSignalState, SignalFilter, SignalFilterConfig, SignalState,
     SuggestedThresholds,
@@ -74,10 +76,9 @@ pub struct EvalConfig {
     pub low_battery_auto_sleep_enabled: bool,
     pub low_battery_percent_threshold: u8,
 
-    // Scenario 5.3 Passive Media
-    pub media_prompt_after_secs: u32,
-    pub media_pause_grace_secs: u32,
-    pub media_max_lease_hours: u32,
+    // Playback without a touch. 0 means as long as it plays.
+    pub music_limit_mins: u32,
+    pub video_limit_mins: u32,
 
     // Scenario 5.4 Mic/Cam app categories
     pub mic_meeting_apps: String,
@@ -136,9 +137,8 @@ impl Default for EvalConfig {
             low_battery_auto_sleep_enabled: true,
             low_battery_percent_threshold: 15,
 
-            media_prompt_after_secs: 300,
-            media_pause_grace_secs: 60,
-            media_max_lease_hours: 8,
+            music_limit_mins: 120,
+            video_limit_mins: 240,
 
             mic_meeting_apps: "zoom, teams, ms-teams, webex, discord, slack, meet, whatsapp, skype, facetime".to_string(),
             mic_creative_apps: "premiere, resolve, davinci, audacity, ableton, fl64, reaper, cubase, obs, vegas, audition, protools".to_string(),
@@ -194,6 +194,8 @@ pub struct Metrics {
     pub running_job: Option<RunningJob>,
     /// Name of an agent that reported "started" and has not reported "finished".
     pub reporting_agent: Option<String>,
+    /// Name of an agent that asked the person something and waits for the answer.
+    pub waiting_agent: Option<String>,
     /// Name of an agent whose session file was written a moment ago.
     pub agent_session: Option<String>,
     /// Busiest program, only used to explain a high processor load.
@@ -209,6 +211,15 @@ pub struct Metrics {
     pub media: MediaSessionSnapshot,
     pub mic_cam: MicCamSnapshot,
     pub power_requests: PowerRequestSnapshot,
+    /// Some program asks for the screen. Only known where the list in `power_requests` is not
+    /// available; it does not say which program.
+    pub screen_requested: Option<bool>,
+    /// A program fills the whole screen (a game, slides, a film).
+    pub full_screen: bool,
+    /// `idle_secs` comes from a game controller, which the system itself does not notice.
+    pub pad_in_use: bool,
+    /// A recorder that is writing its file.
+    pub recording: Option<String>,
     pub lease_tree_cpu_pct: f32,
     pub lease_tree_disk_kbps: f32,
     pub wake_classification: Option<WakeClassification>,
@@ -266,16 +277,17 @@ pub struct EvaluationState {
     // Adaptive baseline threshold suggestions (§8)
     pub baseline_suggester: AdaptiveBaselineSuggester,
 
-    // Passive media state machine (§5.3)
-    pub media_idle_since_epoch: Option<u64>,
-    pub media_prompt_active: bool,
-    pub media_prompt_shown_for_session: Option<String>,
-    pub media_prompt_since_epoch: Option<u64>,
-    pub media_lock_session_key: Option<String>,
-    pub media_lock_app: String,
-    pub media_lock_since_epoch: Option<u64>,
-    pub media_paused_since_epoch: Option<u64>,
-    pub media_sleep_now_session_key: Option<String>,
+    // Playback
+    pub playback_since: Option<u64>,
+    pub playback_paused_since: Option<u64>,
+    pub playback_app: String,
+    /// Someone said "keep it on" without touching the PC, for example from the phone.
+    pub playback_renewed: u64,
+    /// The time is up: the question is shown and the sound goes down.
+    pub fade_since: Option<u64>,
+    pub fade_answered: Option<u64>,
+    /// Nobody answered. Playback does not count again until someone is here.
+    pub playback_over: bool,
 
     /// Per program: since when it has asked for the screen without making a sound.
     pub silent_display_since: HashMap<String, u64>,
@@ -308,8 +320,20 @@ pub struct Seen {
     pub value: f32,
 }
 
-/// A display request or a "playing" media session with no sound for this long is a leftover.
+/// A "playing" media session with no sound for this long is a leftover. Also the length of a
+/// quiet scene, or of a pause between two songs.
 const SILENT_SECS: u64 = 60;
+/// How long a program may keep the screen on without a sound. Silent videos exist, but some
+/// programs also forget to take the request back.
+const SILENT_SCREEN_SECS: u64 = 30 * 60;
+/// Reading or playing in a full-screen window: nobody has to touch the PC for this long.
+const FULL_SCREEN_SECS: u32 = 15 * 60;
+/// From the question until the sound is off.
+pub const FADE_SECS: u64 = 120;
+/// How long the question stays open after someone touched the PC, to choose "Sleep now".
+const ANSWERED_SECS: u64 = 10;
+/// The name for a screen request where the system does not say who made it.
+pub const SOME_PROGRAM: &str = "A program";
 /// A job shorter than this only pauses the countdown.
 const SHORT_JOB_SECS: u64 = 60;
 
@@ -330,26 +354,15 @@ pub fn format_wait(secs: u64) -> String {
 }
 
 impl EvaluationState {
+    /// True when the PC should sleep now.
     pub fn apply_media_prompt_action(&mut self, action: MediaPromptAction, now_epoch: u64) -> bool {
-        match action {
-            MediaPromptAction::KeepAwake | MediaPromptAction::Hide => {
-                if let Some(key) = self.media_prompt_shown_for_session.clone() {
-                    self.media_lock_session_key = Some(key);
-                    self.media_lock_since_epoch = Some(now_epoch);
-                }
-                self.media_prompt_active = false;
-                self.media_prompt_since_epoch = None;
-                false
-            }
-            MediaPromptAction::SleepNow => {
-                self.media_sleep_now_session_key = self.media_prompt_shown_for_session.clone();
-                self.media_lock_session_key = None;
-                self.media_lock_since_epoch = None;
-                self.media_prompt_active = false;
-                self.media_prompt_since_epoch = None;
-                true
-            }
+        self.fade_since = None;
+        self.fade_answered = None;
+        self.playback_over = action == MediaPromptAction::SleepNow;
+        if action == MediaPromptAction::KeepAwake {
+            self.playback_renewed = now_epoch;
         }
+        self.playback_over
     }
 }
 
@@ -380,12 +393,17 @@ pub struct Decision {
     pub woke_from_sleep_reset: bool,
     pub detected_wake_classification: Option<WakeClassification>,
 
-    // Passive media UI/API state (§5.3)
+    // Playback
+    /// Ask whether someone is still listening.
     pub media_prompt_active: bool,
+    /// Someone just answered by touching the PC.
+    pub media_prompt_answered: bool,
     pub media_prompt_app: String,
     pub media_prompt_title: String,
-    pub media_lock_active: bool,
-    pub media_lock_app: String,
+    /// 0 is normal sound, 1 is silence.
+    pub sound_fade: f32,
+    /// How much longer playback counts without a touch.
+    pub media_left_secs: Option<u64>,
 
     // Zombie lease alert (§5.6)
     pub trigger_zombie_lease_alert: Option<(String, u64)>,
@@ -458,6 +476,15 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
             effective_agent_cpu_threshold.min(config.battery_agent_cpu_threshold);
     }
 
+    // "Away" and quiet hours are a clear wish to sleep soon, so they win.
+    let full_screen_in_use = metrics.full_screen
+        && metrics.idle_secs < FULL_SCREEN_SECS
+        && config.idle_threshold_secs >= 60
+        && !config.in_quiet_hours;
+    if full_screen_in_use {
+        effective_idle_threshold = effective_idle_threshold.max(FULL_SCREEN_SECS);
+    }
+
     // 1. Check Wall-Clock Wakeup & Classify Wake Source (§5.9)
     let prev_wall = state.last_wall_clock_secs;
     if prev_wall > 0 && metrics.now_epoch_secs > prev_wall + 10 {
@@ -494,8 +521,12 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
             WakeClassification::UserInput | WakeClassification::ScheduledTimer => {
                 state.unattended_wake_active = false;
                 state.countdown_secs = effective_idle_threshold;
+                state.playback_over = false;
+                state.playback_renewed = metrics.now_epoch_secs;
             }
         }
+        // The time asleep was no time to answer.
+        state.fade_since = None;
         state.job_since_epoch = None;
     }
     let elapsed = if woke_from_sleep_reset || prev_wall == 0 {
@@ -678,10 +709,13 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     let agent_label = metrics
         .reporting_agent
         .clone()
+        .or_else(|| metrics.waiting_agent.clone())
         .or_else(|| metrics.agent_session.clone());
+    let only_waiting = metrics.reporting_agent.is_none() && metrics.waiting_agent.is_some();
     let cond2_pass = !cond2_state.is_blocking() && agent_label.is_none();
     let job_label = friendly_name(&state.agent_seen.who);
     let cond2_text = match (&agent_label, cond2_state.is_blocking()) {
+        (Some(agent), _) if only_waiting => format!("{} waits for your answer", agent),
         (Some(agent), _) => format!("{} is working", agent),
         (None, true) => format!(
             "{} is working ({:.1}% CPU)",
@@ -704,6 +738,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     if config.cond2_agent_cpu_enabled && !cond2_pass {
         is_active_work = true;
         let (who, value, ignore) = match agent_label {
+            Some(agent) if only_waiting => (agent, "waits for you".to_string(), None),
             Some(agent) => (agent, "session active".to_string(), None),
             None => (
                 job_label,
@@ -1076,6 +1111,26 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         });
     }
 
+    // Without administrator rights Windows only says that someone asks for the screen. What can
+    // be heard is the best guess for who it is.
+    let asked_by_someone =
+        metrics.screen_requested == Some(true) && !metrics.power_requests.health.is_available();
+    if asked_by_someone {
+        let source = metrics.media.effective_app_name();
+        let name = match &metrics.recording {
+            Some(recorder) => recorder.clone(),
+            None if metrics.media.is_playing_or_audible() && is_video_app(source) => {
+                source.to_string()
+            }
+            None => SOME_PROGRAM.to_string(),
+        };
+        active_power_owners.push(PowerRequestOwner {
+            category: "DISPLAY".to_string(),
+            caller_type: "PROCESS".to_string(),
+            name,
+        });
+    }
+
     // Programs often keep their display request after a video or call has ended. It only counts
     // while the program can be heard, or if it is a player or a slide show (which drop it
     // themselves on pause).
@@ -1086,7 +1141,8 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
             .audible_apps
             .iter()
             .any(|a| crate::jobs::program_stem(a) == stem)
-            || (is_browser_process(owner) && media_snap.browser_audio_active)
+            || ((is_browser_process(owner) || owner == SOME_PROGRAM)
+                && media_snap.browser_audio_active)
             // No per-program sound information on this system.
             || (media_snap.render_active
                 && media_snap.audible_apps.is_empty()
@@ -1098,6 +1154,8 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         // Without any sound information the request itself is all there is to go by.
         let trusted = !media_snap.health.is_available()
             || is_presentation_app(&o.name)
+            || is_recorder(&o.name)
+            || metrics.full_screen
             || (is_video_app(&o.name) && !is_browser_process(&o.name))
             || o.name == "Media/Display Lock";
         if trusted || can_hear(&o.name) {
@@ -1109,7 +1167,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
             .copied()
             .unwrap_or(metrics.now_epoch_secs);
         still_silent.insert(o.name.clone(), since);
-        if metrics.now_epoch_secs.saturating_sub(since) >= SILENT_SECS {
+        if metrics.now_epoch_secs.saturating_sub(since) >= SILENT_SCREEN_SECS {
             suppressed.push(friendly_name(&o.name));
             false
         } else {
@@ -1120,7 +1178,10 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     suppressed.dedup();
     let suppressed_browser_request = (!suppressed.is_empty()).then(|| suppressed.join(", "));
 
-    let power_req_unavail = metrics.power_requests.health.reason().map(str::to_string);
+    let power_req_unavail = match metrics.screen_requested {
+        Some(_) => None,
+        None => metrics.power_requests.health.reason().map(str::to_string),
+    };
     let cond9_effective_active = config.cond9_power_requests_enabled
         && config.respect_display_requests
         && power_req_unavail.is_none()
@@ -1162,14 +1223,22 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
             .map(|o| o.name.clone())
             .unwrap_or_default();
         let who = friendly_name(&owner);
+        let known = owner != SOME_PROGRAM;
+        let text = if is_recorder(&owner) {
+            format!("{} is recording", who)
+        } else if known {
+            format!("{} is showing a video", who)
+        } else {
+            "A program keeps the screen on".to_string()
+        };
         raw_blockers.push(PendingBlocker::new(
             9,
             "Video",
             &who,
             "keeps the screen on",
-            Some(owner),
-            Some("power_owner".to_string()),
-            format!("{} is showing a video", who),
+            known.then_some(owner),
+            known.then(|| "power_owner".to_string()),
+            text,
         ));
     }
 
@@ -1353,6 +1422,22 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         ));
     }
 
+    // A recorder that is writing its file needs the screen, also when nothing moves on it.
+    let mut is_recording = active_power_owners.iter().any(|o| is_recorder(&o.name));
+    if let (true, Some(recorder)) = (config.cond11_mic_cam_enabled, &metrics.recording) {
+        is_recording = true;
+        let who = friendly_name(recorder);
+        raw_blockers.push(PendingBlocker::new(
+            11,
+            "Recording",
+            &who,
+            "writing its file",
+            Some(recorder.clone()),
+            Some("process".to_string()),
+            format!("{} is recording", who),
+        ));
+    }
+
     // Check Agent Lease & Zombie Lease Detector (§5.6)
     let mut trigger_zombie_lease_alert = None;
     if let Some(until) = state.agent_lease_until_epoch_secs {
@@ -1459,151 +1544,125 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         }
     }
 
-    // Scenario 5.3: Passive Media State Machine
-    let mut passive_media_app = String::new();
-    let mut passive_media_locked = false;
-    let mut passive_media_sleeping_now = false;
-
-    let prompt_trigger_secs = config.media_prompt_after_secs;
+    // Playback. What is on the screen comes first, because a film may run longer than music.
+    let now = metrics.now_epoch_secs;
 
     // A player can stay "playing" for hours after the sound stopped.
     let claims_without_sound = metrics.media.smtc_playing && !metrics.media.render_active;
     let media_stale = if claims_without_sound {
-        let since = *state
-            .media_silent_since
-            .get_or_insert(metrics.now_epoch_secs);
-        metrics.now_epoch_secs.saturating_sub(since) >= SILENT_SECS
+        let since = *state.media_silent_since.get_or_insert(now);
+        now.saturating_sub(since) >= SILENT_SECS
     } else {
         state.media_silent_since = None;
         false
     };
     let media_playing = metrics.media.is_playing_or_audible() && !media_stale;
-    let cur_session_key = if metrics.media.session_key.is_empty() {
-        metrics.media.effective_app_name().to_lowercase()
+
+    // Where the system says that the screen is asked for, that decides what is a video on screen
+    // (music in a background tab does not ask). Elsewhere, fall back to what the player is.
+    let requests_known = config.cond9_power_requests_enabled
+        && config.respect_display_requests
+        && (metrics.power_requests.health.is_available() || metrics.screen_requested.is_some());
+    let source = metrics.media.effective_app_name();
+    let looks_like_video = !requests_known
+        && media_playing
+        && (metrics.media.browser_audio_active
+            || is_video_app(source)
+            || source == "PulseAudio Stream");
+    if looks_like_video {
+        state.last_video_epoch = Some(now);
+    }
+    // A quiet scene must not switch the screen off.
+    let mut video_on_screen = cond9_effective_active
+        || state
+            .last_video_epoch
+            .is_some_and(|t| now.saturating_sub(t) < SILENT_SECS);
+
+    let playing = media_playing || cond9_effective_active;
+    if playing {
+        state.playback_paused_since = None;
+        state.playback_since.get_or_insert(now);
+        state.playback_app = if media_playing {
+            source.to_string()
+        } else {
+            active_power_owners[0].name.clone()
+        };
+    } else if state.playback_since.is_some() {
+        // The pause between two songs does not start the time again.
+        let paused = *state.playback_paused_since.get_or_insert(now);
+        if now.saturating_sub(paused) >= SILENT_SECS {
+            state.playback_since = None;
+            state.playback_paused_since = None;
+        }
+    }
+
+    if fresh_input && state.fade_since.is_some() {
+        state.fade_answered = Some(now);
+    }
+    if fresh_input || is_meeting_live || is_recording || mode != OperationalMode::SmartGuard {
+        state.fade_since = None;
+        state.playback_over = false;
+    }
+
+    let limit_mins = if video_on_screen {
+        config.video_limit_mins
     } else {
-        metrics.media.session_key.clone()
+        config.music_limit_mins
+    };
+    let mut media_left_secs = None;
+    if playing && limit_mins > 0 && !state.playback_over && !is_meeting_live && !is_recording {
+        let counted_from = now
+            .saturating_sub(metrics.idle_secs as u64)
+            .max(state.playback_since.unwrap_or(now))
+            .max(state.playback_renewed);
+        let left = (limit_mins as u64 * 60).saturating_sub(now.saturating_sub(counted_from));
+        media_left_secs = Some(left);
+        if left == 0 && mode == OperationalMode::SmartGuard {
+            state.fade_since.get_or_insert(now);
+        }
+    }
+    // From here on it no longer matters what can be heard: the sound is going down on purpose.
+    if state
+        .fade_since
+        .is_some_and(|t| now.saturating_sub(t) >= FADE_SECS)
+    {
+        state.fade_since = None;
+        state.playback_over = true;
+        state.sleep_when_free = true;
+        state.countdown_secs = 0;
+    }
+    let sound_fade = match state.fade_since {
+        _ if state.playback_over => 1.0,
+        Some(t) => now.saturating_sub(t) as f32 / FADE_SECS as f32,
+        None => 0.0,
     };
 
-    if media_playing {
-        state.media_paused_since_epoch = None;
-
-        // If user clicked "Sleep now" for this specific session key, don't re-prompt or block
-        if state.media_sleep_now_session_key.as_deref() == Some(cur_session_key.as_str()) {
-            passive_media_sleeping_now = true;
-        } else {
-            let media_app = metrics.media.effective_app_name().to_string();
-
-            // Check optional max lease cap
-            let lock_expired = if config.media_max_lease_hours > 0 {
-                state
-                    .media_lock_since_epoch
-                    .map(|st| {
-                        metrics.now_epoch_secs.saturating_sub(st)
-                            >= (config.media_max_lease_hours as u64) * 3600
-                    })
-                    .unwrap_or(false)
+    let mut playback_app = String::new();
+    if state.playback_over {
+        raw_blockers.retain(|b| b.condition != 9);
+        video_on_screen = false;
+        state.last_video_epoch = None;
+    } else if media_playing || state.fade_since.is_some() {
+        playback_app = state.playback_app.clone();
+        let who = friendly_name(&playback_app);
+        let asking = state.fade_since.is_some();
+        raw_blockers.push(PendingBlocker::new(
+            0,
+            "Playing",
+            &who,
+            &match media_left_secs {
+                _ if asking => "asking you".to_string(),
+                Some(left) => format!("up to {} without a touch", format_wait(left)),
+                None => "until it stops".to_string(),
+            },
+            None,
+            None,
+            if asking {
+                format!("{} is still playing. Touch the PC to keep it on", who)
             } else {
-                false
-            };
-            if lock_expired {
-                state.media_lock_session_key = None;
-                state.media_lock_since_epoch = None;
-                state.media_prompt_shown_for_session = None;
-            }
-
-            let same_locked_session =
-                state.media_lock_session_key.as_deref() == Some(cur_session_key.as_str());
-
-            if same_locked_session {
-                passive_media_locked = true;
-                passive_media_app = media_app.clone();
-                state.media_lock_app = media_app.clone();
-                state.media_prompt_active = false;
-            } else if metrics.idle_secs >= prompt_trigger_secs {
-                // Entered Passive Media while human idle!
-                if state.media_prompt_shown_for_session.as_deref() != Some(cur_session_key.as_str())
-                {
-                    state.media_prompt_active = true;
-                    state.media_prompt_shown_for_session = Some(cur_session_key.clone());
-                    state.media_prompt_since_epoch = Some(metrics.now_epoch_secs);
-                } else if state.media_prompt_active {
-                    // Ignoring the prompt means user is present -> auto-convert to session lock after 60s
-                    if let Some(p_since) = state.media_prompt_since_epoch {
-                        if metrics.now_epoch_secs.saturating_sub(p_since) >= 60 {
-                            state.media_prompt_active = false;
-                            state.media_lock_session_key = Some(cur_session_key.clone());
-                            state.media_lock_since_epoch = Some(metrics.now_epoch_secs);
-                            state.media_lock_app = media_app.clone();
-                            passive_media_locked = true;
-                        }
-                    }
-                }
-                passive_media_app = media_app;
-            } else {
-                // User recently active; reset prompt gate until idle returns
-                state.media_prompt_active = false;
-            }
-
-            if !passive_media_sleeping_now {
-                let status_desc = if passive_media_locked {
-                    "until it stops"
-                } else if state.media_prompt_active {
-                    "asking you"
-                } else {
-                    "playing"
-                };
-                let who = friendly_name(metrics.media.effective_app_name());
-                raw_blockers.push(PendingBlocker::new(
-                    0,
-                    "Playing",
-                    &who,
-                    status_desc,
-                    None,
-                    None,
-                    format!("{} is playing", who),
-                ));
-            }
-        }
-    } else {
-        // Media paused / stopped -> clear after pause_grace_secs (default 60s, §5.3 & T9)
-        state.media_idle_since_epoch = None;
-        if state.media_lock_session_key.is_some()
-            || state.media_prompt_active
-            || state.media_sleep_now_session_key.is_some()
-        {
-            let paused_since = *state
-                .media_paused_since_epoch
-                .get_or_insert(metrics.now_epoch_secs);
-            if metrics.now_epoch_secs.saturating_sub(paused_since)
-                >= config.media_pause_grace_secs as u64
-            {
-                state.media_lock_session_key = None;
-                state.media_lock_since_epoch = None;
-                state.media_lock_app.clear();
-                state.media_prompt_active = false;
-                state.media_prompt_since_epoch = None;
-                state.media_prompt_shown_for_session = None;
-                state.media_sleep_now_session_key = None;
-                state.media_paused_since_epoch = None;
-            } else if state.media_lock_session_key.is_some() {
-                passive_media_locked = true;
-                passive_media_app = if state.media_lock_app.is_empty() {
-                    "Media Player".to_string()
-                } else {
-                    state.media_lock_app.clone()
-                };
-                let who = friendly_name(&passive_media_app);
-                raw_blockers.push(PendingBlocker::new(
-                    0,
-                    "Playing",
-                    &who,
-                    "just paused",
-                    None,
-                    None,
-                    format!("{} was playing", who),
-                ));
-            }
-        }
+                format!("{} is playing", who)
+            },
+        ));
     }
 
     // Update blocker_first_seen timestamps for exact "since when" reporting (§6)
@@ -1647,11 +1706,8 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         UserIntent::MeetingLive {
             app: meeting_app_name,
         }
-    } else if !passive_media_app.is_empty() && !passive_media_sleeping_now {
-        UserIntent::PassiveMedia {
-            app: passive_media_app.clone(),
-            locked: passive_media_locked,
-        }
+    } else if !playback_app.is_empty() {
+        UserIntent::PassiveMedia { app: playback_app }
     } else if is_active_work {
         UserIntent::ActiveWork {
             summary: active_work_labels.join(", "),
@@ -1666,40 +1722,23 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         UserIntent::IdleReady
     };
 
-    // Stage 1 (Display-off) & OS Wake Lock per §3 & §6 & §5.8
-    //
-    // Where the system lists display requests, those decide what is a video on screen (music in
-    // a background tab has none). Elsewhere, fall back to what the player is.
-    let requests_known = config.cond9_power_requests_enabled
-        && config.respect_display_requests
-        && metrics.power_requests.health.is_available();
-    let source = metrics.media.effective_app_name();
-    let looks_like_video = !requests_known
-        && media_playing
-        && (metrics.media.browser_audio_active
-            || is_video_app(source)
-            || source == "PulseAudio Stream");
-    if looks_like_video {
-        state.last_video_epoch = Some(metrics.now_epoch_secs);
-    }
-    // A quiet scene must not switch the screen off.
-    let video_on_screen = cond9_effective_active
-        || state
-            .last_video_epoch
-            .is_some_and(|t| metrics.now_epoch_secs.saturating_sub(t) < SILENT_SECS);
-
     // Sound that comes out of the monitor stops when the monitor turns off.
     let defer_display_off_for_monitor_audio = video_on_screen
-        || (config.protect_monitor_audio && metrics.media.monitor_speaker_active && media_playing);
+        || (config.protect_monitor_audio
+            && metrics.media.monitor_speaker_active
+            && media_playing
+            && !state.playback_over);
+    let someone_watches =
+        is_meeting_live || is_recording || full_screen_in_use || metrics.pad_in_use;
 
     let stage1_display_off_allowed = mode == OperationalMode::SmartGuard
         && !is_human_active
-        && !is_meeting_live
+        && !someone_watches
         && !defer_display_off_for_monitor_audio;
     let hold_os_wake_lock = mode == OperationalMode::BestPerformance
         || (mode == OperationalMode::SmartGuard && job_blocked);
     let hold_display_on = mode == OperationalMode::BestPerformance
-        || (mode == OperationalMode::SmartGuard && (is_meeting_live || video_on_screen));
+        || (mode == OperationalMode::SmartGuard && (someone_watches || video_on_screen));
 
     // Critical Low Battery Override
     let mut critical_battery_sleep = false;
@@ -1801,6 +1840,10 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         };
     }
 
+    let prompt_answered = state
+        .fade_answered
+        .is_some_and(|t| metrics.now_epoch_secs.saturating_sub(t) < ANSWERED_SECS);
+
     let trigger_grace_banner = mode == OperationalMode::SmartGuard
         && all_conditions_pass
         && state.countdown_secs <= config.grace_period_secs
@@ -1827,19 +1870,12 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         log_monitor_off_duration,
         woke_from_sleep_reset,
         detected_wake_classification,
-        media_prompt_active: state.media_prompt_active,
-        media_prompt_app: if state.media_prompt_active {
-            metrics.media.effective_app_name().to_string()
-        } else {
-            String::new()
-        },
-        media_prompt_title: if state.media_prompt_active {
-            metrics.media.smtc_title.clone()
-        } else {
-            String::new()
-        },
-        media_lock_active: state.media_lock_session_key.is_some(),
-        media_lock_app: state.media_lock_app.clone(),
+        media_prompt_active: state.fade_since.is_some() || prompt_answered,
+        media_prompt_answered: prompt_answered,
+        media_prompt_app: state.playback_app.clone(),
+        media_prompt_title: metrics.media.smtc_title.clone(),
+        sound_fade,
+        media_left_secs,
         trigger_zombie_lease_alert,
         active_power_owners,
         suppressed_browser_request,
@@ -2054,82 +2090,6 @@ mod tests {
         assert_eq!(d.intent.code(), "MeetingLive");
     }
 
-    /// T8, T9, T10: Passive media prompt, Hide lock, Display off allowed,
-    /// track change does NOT re-prompt, pause >60s clears lock and sleeps!
-    #[test]
-    fn replay_t8_t9_t10_passive_media_lifecycle() {
-        let mut cfg = base_config();
-        cfg.media_prompt_after_secs = 60;
-        cfg.monitor_timeout_mins = 5;
-        let mut st = fresh_state(&cfg, 1000);
-
-        // T8: Media playing, human idle 600s -> triggers prompt ONCE
-        let mut m = passing_metrics(1000);
-        m.idle_secs = 600;
-        m.media = MediaSessionSnapshot {
-            health: ProbeHealth::Available,
-            render_active: true,
-            smtc_playing: true,
-            smtc_app: "Spotify.exe".to_string(),
-            smtc_title: "Song A".to_string(),
-            session_key: "spotify::session-1".to_string(),
-            ..Default::default()
-        };
-
-        let d1 = evaluate(&cfg, &m, &mut st);
-        assert!(d1.media_prompt_active, "T8 should raise media prompt");
-        assert!(!d1.all_conditions_pass);
-        assert!(
-            d1.stage1_display_off_allowed,
-            "T8 Stage 1 display off still allowed"
-        );
-
-        // User clicks Hide -> creates lock bound to session_key
-        st.apply_media_prompt_action(MediaPromptAction::Hide, 1001);
-        let d2 = evaluate(&cfg, &m, &mut st);
-        assert!(!d2.media_prompt_active);
-        assert!(d2.media_lock_active);
-        assert!(!d2.all_conditions_pass, "T8 locked playback blocks Stage 2");
-        assert!(d2.stage1_display_off_allowed);
-
-        // T10: Playlist changes track title ("Song B") with same session key -> NO re-prompt!
-        m.now_epoch_secs = 1180;
-        m.idle_secs = 780;
-        m.media.smtc_title = "Song B - Another Track".to_string();
-        let d3 = evaluate(&cfg, &m, &mut st);
-        assert!(
-            !d3.media_prompt_active,
-            "T10 title change must NOT re-prompt"
-        );
-        assert!(d3.media_lock_active);
-        assert!(!d3.all_conditions_pass);
-
-        // T9: Media pauses for 90s -> clears lock after 60s grace and enters normal countdown
-        m.media.render_active = false;
-        m.media.smtc_playing = false;
-        m.media.smtc_paused_or_stopped = true;
-        // t=1181 (paused 0s): still locked within pause grace
-        m.now_epoch_secs = 1181;
-        let d_grace = evaluate(&cfg, &m, &mut st);
-        assert!(d_grace.media_lock_active);
-        // t=1271 (paused 90s > 60s): lock cleared, countdown resumes!
-        m.now_epoch_secs = 1271; // note gap triggers reset handler cleanly unless stepped; step by 1s from 1182:
-        for s in 1182..=1272 {
-            m.now_epoch_secs = s;
-            m.idle_secs = 780 + (s - 1180) as u32;
-            let _ = evaluate(&cfg, &m, &mut st);
-        }
-        assert!(
-            !st.media_lock_session_key.is_some(),
-            "T9 lock must clear after 90s pause"
-        );
-        let d_after = evaluate(&cfg, &m, &mut st);
-        assert!(
-            d_after.all_conditions_pass,
-            "T9 normal countdown resumes after pause grace"
-        );
-    }
-
     /// T11 & T12: Best Performance vs Guard Off.
     #[test]
     fn replay_t11_t12_operational_modes() {
@@ -2312,7 +2272,6 @@ mod tests {
             render_peak: 0.25,
             browser_audio_active: true,
             render_app: "chrome.exe".to_string(),
-            session_key: "render::chrome.exe::1".to_string(),
             audible_apps: vec!["chrome.exe".to_string()],
             ..Default::default()
         };
@@ -2393,15 +2352,20 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_browser_that_forgot_its_request_does_not_count() {
+    fn a_silent_browser_that_forgot_its_request_does_not_count_forever() {
         let cfg = base_config();
-        let at = sleeps_after(&cfg, 900, |_, m| {
+        let at = sleeps_after(&cfg, 2400, |_, m| {
             m.power_requests.owners = vec![PowerRequestOwner {
                 category: "DISPLAY".to_string(),
                 caller_type: "PROCESS".to_string(),
                 name: "msedge.exe".to_string(),
             }];
-        });
-        assert!(at.is_some(), "a stuck request must not keep the PC awake");
+        })
+        .expect("a stuck request must not keep the PC awake");
+        assert!(
+            at >= SILENT_SCREEN_SECS,
+            "a silent video needs more than {}s",
+            at
+        );
     }
 }

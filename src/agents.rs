@@ -16,26 +16,144 @@ pub fn run_hook(name: &str) {
         .read_to_string(&mut input);
     let event: Value =
         serde_json::from_str(input.trim_start_matches('\u{feff}')).unwrap_or_default();
-    let _ = crate::send_cli_request(&report_path(name, &event));
+    let (hour, minute) = crate::get_local_hour_minute();
+    if let Some(mut path) = report_path(name, &event, hour * 60 + minute) {
+        // Once per task is enough, the app remembers it.
+        if event["hook_event_name"] == "UserPromptSubmit" {
+            if let Some(pid) = tool_process() {
+                path.push_str(&format!("&pid={}", pid));
+            }
+        }
+        let _ = crate::send_cli_request(&path);
+    }
     // Codex and Gemini CLI expect JSON.
     println!("{{}}");
 }
 
-fn report_path(name: &str, event: &Value) -> String {
-    let text = |key: &str| event.get(key).and_then(|v| v.as_str());
-    let id = text("session_id").unwrap_or("default");
-    let finished = matches!(
-        text("hook_event_name").unwrap_or(""),
-        "Stop" | "SessionEnd" | "AfterAgent"
-    );
-    agent_path(name, &format!("{}:{}", name, id), !finished)
+/// The tool that started this hook. In between there can be a shell that ends at once.
+fn tool_process() -> Option<u32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    const SHELLS: &[&str] = &[
+        "cmd",
+        "powershell",
+        "pwsh",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+    ];
+    let mut sys = System::new().ok()?;
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let mut process = sys.process(Pid::from_u32(std::process::id()))?;
+    for _ in 0..8 {
+        process = sys.process(process.parent()?)?;
+        let name = crate::jobs::program_stem(&process.name().to_string_lossy());
+        if process.run_time() >= 10 && !SHELLS.contains(&name.as_str()) {
+            return Some(process.pid().as_u32());
+        }
+    }
+    None
 }
 
-/// The app's own address for "started" and "finished".
-pub fn agent_path(name: &str, id: &str, working: bool) -> String {
+/// `None` when the event says nothing about the work.
+fn report_path(name: &str, event: &Value, minute_of_day: u32) -> Option<String> {
+    let text = |key: &str| event.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let mut secs = 0;
+    let what = match text("hook_event_name") {
+        // The turn is over, but it can have left something running.
+        "Stop" => {
+            let list = |key: &str| {
+                event
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            };
+            let next = list("session_crons")
+                .filter_map(|c| minutes_until(c["schedule"].as_str()?, minute_of_day))
+                .min();
+            if list("background_tasks").any(runs_on_this_pc) {
+                "background"
+            } else if let Some(minutes) = next {
+                secs = minutes * 60;
+                "scheduled"
+            } else {
+                "finished"
+            }
+        }
+        "StopFailure" | "Interrupt" | "SessionEnd" | "AfterAgent" => "finished",
+        "PreToolUse" => match text("tool_name") {
+            "AskUserQuestion" | "ExitPlanMode" => "waiting",
+            _ => "tool",
+        },
+        "Notification" => match text("notification_type") {
+            "permission_prompt"
+            | "elicitation_dialog"
+            | "elicitation_url_dialog"
+            | "agent_needs_input" => "waiting",
+            "idle_prompt" => "idle",
+            _ => return None,
+        },
+        _ => "started",
+    };
+    let id = match text("session_id") {
+        "" => "default",
+        id => id,
+    };
+    let mut path = agent_path(name, &format!("{}:{}", name, id), what);
+    if secs > 0 {
+        path.push_str(&format!("&secs={}", secs));
+    }
+    Some(path)
+}
+
+fn runs_on_this_pc(task: &Value) -> bool {
+    let is = |key: &str, words: &[&str]| words.contains(&task[key].as_str().unwrap_or(""));
+    !is(
+        "status",
+        &["completed", "failed", "stopped", "killed", "idle"],
+    ) && !is("type", &["cloud session", "remote_agent"])
+}
+
+/// Minutes until a cron time comes up, if that is within the next hour. Days are not looked at:
+/// a wrong guess costs one hour, a missed one would cost the work.
+fn minutes_until(cron: &str, minute_of_day: u32) -> Option<u64> {
+    let mut fields = cron.split_whitespace();
+    let (minutes, hours) = (fields.next()?, fields.next()?);
+    (1..=60).find_map(|ahead| {
+        let at = (minute_of_day + ahead) % 1440;
+        (in_field(minutes, at % 60, 60) && in_field(hours, at / 60, 24)).then_some(ahead as u64)
+    })
+}
+
+/// One cron field: "*", "5", "1-5", "*/15", "0,30".
+fn in_field(field: &str, value: u32, end: u32) -> bool {
+    field.split(',').any(|part| {
+        let (range, step) = match part.split_once('/') {
+            Some((range, step)) => (range, step.parse().unwrap_or(0)),
+            None => (part, 1),
+        };
+        let (from, to) = match range.split_once('-') {
+            _ if range == "*" => (Some(0), Some(end)),
+            Some((a, b)) => (a.parse().ok(), b.parse().ok()),
+            None if part.contains('/') => (range.parse().ok(), Some(end)),
+            None => (range.parse().ok(), range.parse().ok()),
+        };
+        match (from, to) {
+            (Some(from), Some(to)) if step > 0 => {
+                (from..=to).contains(&value) && (value - from) % step == 0
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The app's own address for what an agent is doing (see `reports.rs`).
+pub fn agent_path(name: &str, id: &str, what: &str) -> String {
     format!(
         "/api/agent?event={}&id={}&name={}",
-        if working { "started" } else { "finished" },
+        what,
         encode(id),
         encode(name)
     )
@@ -55,7 +173,7 @@ pub fn encode(s: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Method {
-    /// Events that mean "still working", then events that mean "finished".
+    /// See `report_path` for what each event means.
     Hooks {
         events: &'static [&'static str],
         timeout: u64,
@@ -102,7 +220,16 @@ pub const TOOLS: &[Tool] = &[
         traces: &[".claude"],
         program: "claude",
         method: Method::Hooks {
-            events: &["UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"],
+            events: &[
+                "UserPromptSubmit",
+                "PreToolUse",
+                "PostToolUse",
+                "Notification",
+                "Stop",
+                "StopFailure",
+                "Interrupt",
+                "SessionEnd",
+            ],
             timeout: 10,
             direct: true,
         },
@@ -171,7 +298,7 @@ pub enum Link {
     NotInstalled,
     NotConnected,
     Connected,
-    /// Set up for a copy of this app at another place.
+    /// Set up by an older version, or for a copy of this app at another place.
     OtherCopy,
 }
 
@@ -444,15 +571,83 @@ pub fn disconnect_all() {
 mod tests {
     use super::*;
 
+    fn reported(event: Value) -> String {
+        let path = report_path("Claude Code", &event, 9 * 60 + 50).unwrap_or_default();
+        let what = path.trim_start_matches("/api/agent?event=");
+        what.split('&').next().unwrap_or("").to_string()
+    }
+
     #[test]
-    fn events_become_started_or_finished() {
+    fn events_become_reports() {
         let e = json!({"session_id": "a b", "hook_event_name": "Stop"});
         assert_eq!(
-            report_path("Claude Code", &e),
+            report_path("Claude Code", &e, 0).unwrap(),
             "/api/agent?event=finished&id=Claude%20Code%3Aa%20b&name=Claude%20Code"
         );
-        let e = json!({"session_id": "x", "hook_event_name": "UserPromptSubmit"});
-        assert!(report_path("Claude Code", &e).contains("event=started"));
+        for (event, wanted) in [
+            ("UserPromptSubmit", "started"),
+            ("PostToolUse", "started"),
+            ("PreToolUse", "tool"),
+            ("BeforeAgent", "started"),
+            ("AfterAgent", "finished"),
+            // The key Esc, and a usage limit
+            ("Interrupt", "finished"),
+            ("StopFailure", "finished"),
+            ("SessionEnd", "finished"),
+        ] {
+            assert_eq!(
+                reported(json!({"hook_event_name": event})),
+                wanted,
+                "{}",
+                event
+            );
+        }
+    }
+
+    #[test]
+    fn questions_are_waiting() {
+        for kind in [
+            "permission_prompt",
+            "elicitation_dialog",
+            "agent_needs_input",
+        ] {
+            let e = json!({"hook_event_name": "Notification", "notification_type": kind});
+            assert_eq!(reported(e), "waiting");
+        }
+        let e = json!({"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion"});
+        assert_eq!(reported(e), "waiting");
+        let e = json!({"hook_event_name": "Notification", "notification_type": "auth_success"});
+        assert_eq!(reported(e), "");
+    }
+
+    #[test]
+    fn work_that_goes_on_after_the_answer() {
+        let stop = |tasks: Value, crons: Value| json!({"hook_event_name": "Stop", "background_tasks": tasks, "session_crons": crons});
+        let shell = json!([{"id": "1", "type": "shell", "status": "running"}]);
+        assert_eq!(reported(stop(shell, json!([]))), "background");
+        let done = json!([{"id": "1", "type": "shell", "status": "completed"}]);
+        assert_eq!(reported(stop(done, json!([]))), "finished");
+        // It is 9:50.
+        let soon = json!([{"id": "1", "schedule": "10 10 * * *", "recurring": false}]);
+        let path = report_path("x", &stop(json!([]), soon), 9 * 60 + 50).unwrap();
+        assert!(path.contains("event=scheduled") && path.ends_with("&secs=1200"));
+        let tomorrow = json!([{"id": "1", "schedule": "0 9 * * *", "recurring": true}]);
+        assert_eq!(reported(stop(json!([]), tomorrow)), "finished");
+    }
+
+    #[test]
+    fn cron_times_are_read() {
+        assert_eq!(minutes_until("*/15 * * * *", 50), Some(10));
+        assert_eq!(minutes_until("0,30 * * * *", 50), Some(10));
+        assert_eq!(minutes_until("5 0 * * *", 23 * 60 + 55), Some(10));
+        assert_eq!(minutes_until("0 9-17 * * 1-5", 8 * 60 + 30), Some(30));
+        assert_eq!(minutes_until("0 12 * * *", 8 * 60), None);
+        assert_eq!(minutes_until("not a time", 0), None);
+    }
+
+    #[test]
+    fn the_tool_is_found_without_a_crash() {
+        let _ = tool_process();
     }
 
     #[test]

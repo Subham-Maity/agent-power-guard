@@ -174,7 +174,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
         if toggle_setting(
             ui,
             "Films and presentations",
-            "A program asks to keep the screen on. Without sound for a minute it is ignored.",
+            "A program asks to keep the screen on. Without a sound this counts for half an hour, in full screen longer.",
             &mut video,
         ) {
             c.cond9_power_requests_enabled = video;
@@ -187,19 +187,28 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
             "Keeps the screen on while music plays through its speakers.",
             &mut c.protect_monitor_audio,
         );
-        setting(
+        let mut limit = |ui: &mut egui::Ui, title: &str, about: &str, mins: &mut u32| {
+            setting(ui, title, about, |ui| {
+                changed |= choose_minutes(
+                    ui,
+                    title,
+                    mins,
+                    &[30, 60, 120, 240, 360, 480],
+                    "As long as it plays",
+                );
+            });
+        };
+        limit(
             ui,
-            "Ask about music after",
-            "Then it asks whether to stay awake",
-            |ui| {
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut c.media_prompt_after_secs, 30..=1800)
-                            .logarithmic(true)
-                            .suffix(" s"),
-                    )
-                    .changed();
-            },
+            "Music without a touch",
+            "Then it asks, turns the sound down slowly and lets the PC sleep. Any touch brings the sound back.",
+            &mut c.music_limit_mins,
+        );
+        limit(
+            ui,
+            "Films without a touch",
+            "The same for everything that keeps the screen on.",
+            &mut c.video_limit_mins,
         );
     });
 
@@ -248,14 +257,6 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
                 );
                 whole(
                     ui,
-                    "Music may pause for",
-                    &mut c.media_pause_grace_secs,
-                    10,
-                    300,
-                    " s",
-                );
-                whole(
-                    ui,
                     "Report a silent task after",
                     &mut c.lease_idle_mins,
                     5,
@@ -278,7 +279,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
                 changed |= words(
                     ui,
                     "Recording programs",
-                    "Count only while there is sound.",
+                    "Count while there is sound. Screen recorders also count while they write their file.",
                     &mut c.mic_creative_apps,
                 );
                 changed |= words(

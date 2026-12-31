@@ -165,6 +165,25 @@ const RULES: &[JobRule] = &[
     worker("localsend_app", "LocalSend"),
 ];
 
+/// Record the screen. They use some processor just by being open, so only writing counts.
+const RECORDERS: &[&str] = &[
+    "obs",
+    "obs32",
+    "obs64",
+    "streamlabs desktop",
+    "bdcam",
+    "camtasia",
+    "camtasiarecorder",
+    "simplescreenrecorder",
+    "kooha",
+];
+/// A recording of a still picture is about this large (KB/s).
+pub const RECORDING_KBPS: f32 = 60.0;
+
+pub fn is_recorder(process_name: &str) -> bool {
+    RECORDERS.contains(&program_stem(process_name).as_str())
+}
+
 /// Other programs that only need a readable name.
 const NAMES: &[(&str, &str)] = &[
     ("chrome", "Chrome"),
@@ -195,7 +214,14 @@ const NAMES: &[(&str, &str)] = &[
     ("aria2c", "aria2"),
     ("fdm", "Free Download Manager"),
     ("steam", "Steam"),
+    ("agent-power-guard", "Agent Power Guard"),
+    ("agent-power-gua", "Agent Power Guard"),
+    ("wallpaper32", "Wallpaper Engine"),
+    ("wallpaper64", "Wallpaper Engine"),
     ("obs64", "OBS Studio"),
+    ("obs32", "OBS Studio"),
+    ("obs", "OBS Studio"),
+    ("bdcam", "Bandicam"),
     ("zunemusic", "Media Player"),
     ("microsoft.media.player", "Media Player"),
 ];
@@ -381,6 +407,7 @@ mod tests {
         assert!(find_rule("codegen.exe").is_none());
         assert!(find_rule("goodsync.exe").is_none());
         assert!(find_rule("dwm.exe").is_none());
+        assert!(is_recorder("obs64.exe") && !is_recorder("obsidian.exe"));
     }
 
     #[test]

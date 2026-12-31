@@ -142,7 +142,7 @@ impl DiagnosticPhase {
             DiagnosticPhase::Phase4PrimaryMedia => "4. A video plays",
             DiagnosticPhase::Phase5SecondaryMedia => "5. Music in a second tab",
             DiagnosticPhase::Phase6AudioMicRelease => "6. The video is closed",
-            DiagnosticPhase::Phase7HumanBehavior => "7. Work without a person",
+            DiagnosticPhase::Phase7HumanBehavior => "7. After the video",
             DiagnosticPhase::Phase8Synthesis => "8. Report",
             DiagnosticPhase::Completed => "Done",
             DiagnosticPhase::Cancelled => "Stopped",
@@ -169,9 +169,7 @@ impl DiagnosticPhase {
             DiagnosticPhase::Phase6AudioMicRelease => {
                 "Closes the video and checks that no program keeps the screen on afterwards."
             }
-            DiagnosticPhase::Phase7HumanBehavior => {
-                "Checks that background work counts without anyone at the keyboard."
-            }
+            DiagnosticPhase::Phase7HumanBehavior => "Checks that the countdown goes on again.",
             DiagnosticPhase::Phase8Synthesis => "Puts the results together.",
             DiagnosticPhase::Completed => "The report is below.",
         }
@@ -192,7 +190,9 @@ pub enum DiagSeverity {
     Critical,
     /// Warning: sub-optimal configuration, lingering lock, or elevated background load.
     Warning,
-    /// Informational: healthy behavior or nominal metric observed.
+    /// The test could not find out.
+    Unclear,
+    /// Measured, and as it should be.
     Info,
 }
 
@@ -201,9 +201,21 @@ impl DiagSeverity {
         match self {
             DiagSeverity::Critical => "[CRITICAL]",
             DiagSeverity::Warning => "[WARNING]",
+            DiagSeverity::Unclear => "[NOT MEASURED]",
             DiagSeverity::Info => "[OK]",
         }
     }
+}
+
+/// One question of the self-test. `passed` is `None` when it could not be measured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub passed: Option<bool>,
+    pub about: &'static str,
+    pub yes: &'static str,
+    pub no: &'static str,
+    pub why: String,
+    pub advice: &'static str,
 }
 
 /// A specific diagnostic finding with actionable recommendation.
@@ -383,7 +395,6 @@ pub struct DiagnosticSession {
     pub primary_media_opened: bool,
     pub secondary_media_opened: bool,
     pub status_banner: String,
-    pub premature_sleep_detected: bool,
     pub zombie_lock_detected: bool,
     pub disk_blocker_detected: bool,
     pub mic_blocker_detected: bool,
@@ -400,7 +411,14 @@ pub struct DiagnosticSession {
     pub revert_pressure_triggered: bool,
     pub revert_pressure_verified: bool,
     pub revert_pressure_sec: Option<u32>,
-    pub human_behavior_verified: bool,
+    /// What kept the PC awake while nothing should have been running.
+    pub quiet_blocker: Option<String>,
+    /// Seconds in which the test video could be heard, and those of them in which the countdown
+    /// to sleep went on.
+    pub video_heard_secs: u32,
+    pub video_unprotected_secs: u32,
+    /// The countdown went on after the video was closed.
+    pub sleeps_after_video: bool,
     // Media Tab Lifecycle & Inspector State:
     pub media_tabs_open: bool,
     pub media_close_requested: bool,
@@ -415,9 +433,6 @@ pub struct DiagnosticSession {
     pub baseline_median_cpu: f32,
     pub external_audio_polluted_baseline: bool,
     pub external_audio_app: String,
-    pub display_audit_unavailable: bool,
-    pub reverse_sleep_inconclusive: bool,
-    pub revert_pressure_inconclusive: bool,
 }
 
 impl Default for DiagnosticSession {
@@ -436,7 +451,6 @@ impl Default for DiagnosticSession {
             primary_media_opened: false,
             secondary_media_opened: false,
             status_banner: "Ready to run autonomous diagnostic suite.".to_string(),
-            premature_sleep_detected: false,
             zombie_lock_detected: false,
             disk_blocker_detected: false,
             mic_blocker_detected: false,
@@ -452,7 +466,10 @@ impl Default for DiagnosticSession {
             revert_pressure_triggered: false,
             revert_pressure_verified: false,
             revert_pressure_sec: None,
-            human_behavior_verified: false,
+            quiet_blocker: None,
+            video_heard_secs: 0,
+            video_unprotected_secs: 0,
+            sleeps_after_video: false,
             media_tabs_open: false,
             media_close_requested: false,
             chrome_detected: false,
@@ -464,9 +481,6 @@ impl Default for DiagnosticSession {
             baseline_median_cpu: 10.0,
             external_audio_polluted_baseline: false,
             external_audio_app: String::new(),
-            display_audit_unavailable: false,
-            reverse_sleep_inconclusive: false,
-            revert_pressure_inconclusive: false,
         }
     }
 }
@@ -496,7 +510,6 @@ impl DiagnosticSession {
             "Test running: Hands off keyboard & mouse for {} seconds.",
             total
         );
-        self.premature_sleep_detected = false;
         self.zombie_lock_detected = false;
         self.disk_blocker_detected = false;
         self.mic_blocker_detected = false;
@@ -512,7 +525,10 @@ impl DiagnosticSession {
         self.revert_pressure_triggered = false;
         self.revert_pressure_verified = false;
         self.revert_pressure_sec = None;
-        self.human_behavior_verified = false;
+        self.quiet_blocker = None;
+        self.video_heard_secs = 0;
+        self.video_unprotected_secs = 0;
+        self.sleeps_after_video = false;
         self.media_tabs_open = false;
         self.media_close_requested = false;
         self.chrome_detected = find_chrome_executable().is_some();
@@ -523,9 +539,6 @@ impl DiagnosticSession {
         self.baseline_median_cpu = 10.0;
         self.external_audio_polluted_baseline = false;
         self.external_audio_app.clear();
-        self.display_audit_unavailable = false;
-        self.reverse_sleep_inconclusive = false;
-        self.revert_pressure_inconclusive = false;
     }
 
     /// Cancels an in-progress diagnostic run, safely closing media tabs.
@@ -615,6 +628,13 @@ impl DiagnosticSession {
         let mut workload_cmd = DiagWorkloadCommand::None;
         let mut note = String::new();
         let display_power_request = display_audit_state == DisplayRequestAuditState::Asserted;
+        // The only thing that counts: does the countdown to sleep go on or not?
+        let before = self.samples.last().and_then(|s| s.countdown_secs);
+        let running_down = match (before, countdown_secs) {
+            (_, Some(0)) => true,
+            (Some(before), Some(now)) => now < before,
+            _ => false,
+        };
 
         // Calculate phase boundaries based on duration mode (120s or 300s):
         // 300s timeline:
@@ -726,22 +746,9 @@ impl DiagnosticSession {
             self.reverse_sleep_test_sec = Some(sec);
 
             if self.external_audio_polluted_baseline {
-                self.reverse_sleep_inconclusive = true;
-                reverse_blocked_now = Some(true);
                 note.push_str("[REVERSE SLEEP TEST INCONCLUSIVE: External background audio active during baseline] ");
             } else {
-                let has_workload_blocker = blockers.iter().any(|b| {
-                    b.contains("Condition 4")
-                        || b.contains("Condition 5")
-                        || b.contains("Condition 2")
-                        || b.contains("Workload")
-                        || b.contains("Coding Agent")
-                        || b.contains("Lease")
-                });
-                let is_protected = has_workload_blocker
-                    || (cpu_pct > self.baseline_median_cpu + 4.0 && countdown_secs.is_none())
-                    || intent_label.contains("Active")
-                    || intent_label.contains("Work");
+                let is_protected = !running_down && !blockers.is_empty();
 
                 if is_protected {
                     self.reverse_sleep_blocked_by_guard = true;
@@ -777,18 +784,13 @@ impl DiagnosticSession {
             && sec >= self.revert_pressure_sec.unwrap_or(0) + 5
         {
             if self.external_audio_polluted_baseline {
-                self.revert_pressure_inconclusive = true;
-                revert_verified_now = Some(true);
                 note.push_str(
                     "[REVERT PRESSURE INCONCLUSIVE: External background audio held countdown] ",
                 );
-            } else {
-                let recovery_threshold = (self.baseline_median_cpu + 4.0).clamp(8.0, 35.0);
-                if cpu_pct <= recovery_threshold && disk_write_kbps <= 3500.0 {
-                    self.revert_pressure_verified = true;
-                    revert_verified_now = Some(true);
-                    note.push_str("[REVERT PRESSURE PASS: CPU/Disk returned to baseline idle, countdown resumed] ");
-                }
+            } else if running_down {
+                self.revert_pressure_verified = true;
+                revert_verified_now = Some(true);
+                note.push_str("[Countdown goes on after the job] ");
             }
         }
 
@@ -796,16 +798,12 @@ impl DiagnosticSession {
         let mut sleep_fired = false;
 
         // In Phase 1 Baseline Idle: evaluate simulated display-off and sleep triggers
-        let baseline_idle_healthy = cpu_pct <= (self.baseline_median_cpu + 2.0).clamp(6.0, 18.0)
-            && disk_write_kbps <= 3000.0
-            && !audio_render_active
-            && !mic_capture_active;
         let disp_target_sec = if total <= 120 { 16 } else { 32 };
         if next_phase == DiagnosticPhase::Phase1Baseline
             && sec >= disp_target_sec
             && self.display_off_simulated_at.is_none()
         {
-            if baseline_idle_healthy || display_off_condition_met {
+            if display_off_condition_met {
                 self.record_display_off_trigger(est_active_watts, est_display_off_watts);
                 display_off_fired = true;
                 let drop = (est_active_watts - est_display_off_watts).max(0.0);
@@ -821,7 +819,9 @@ impl DiagnosticSession {
             && sec >= sleep_target_sec
             && self.sleep_simulated_at.is_none()
         {
-            if baseline_idle_healthy || sleep_condition_met {
+            self.quiet_blocker = blockers.first().cloned();
+            if running_down || sleep_condition_met {
+                self.quiet_blocker = None;
                 self.record_sleep_trigger(est_active_watts, est_sleep_watts);
                 sleep_fired = true;
                 let drop = (est_active_watts - est_sleep_watts).max(0.0);
@@ -864,39 +864,26 @@ impl DiagnosticSession {
             );
         }
 
-        // Phase 7: Human Behavior Analysis
-        if next_phase == DiagnosticPhase::Phase7HumanBehavior && !self.human_behavior_verified {
-            self.human_behavior_verified = true;
-            note.push_str("[Human vs Agent Check: Verified agent background protection without mouse jitter] ");
+        // After the video: the countdown must go on again
+        if matches!(
+            next_phase,
+            DiagnosticPhase::Phase6AudioMicRelease | DiagnosticPhase::Phase7HumanBehavior
+        ) && running_down
+            && !self.sleeps_after_video
+        {
+            self.sleeps_after_video = true;
+            note.push_str("[Countdown goes on after the video] ");
         }
 
-        // Detect Premature Sleep Bug with Tri-State OS DISPLAY Audit:
-        if next_phase == DiagnosticPhase::Phase4PrimaryMedia
-            || next_phase == DiagnosticPhase::Phase5SecondaryMedia
+        // While the video can be heard, the countdown must stand still
+        if (next_phase == DiagnosticPhase::Phase4PrimaryMedia
+            || next_phase == DiagnosticPhase::Phase5SecondaryMedia)
+            && (audio_render_active || audio_peak > 0.01)
         {
-            let is_playing = audio_render_active || audio_peak > 0.01;
-            if is_playing {
-                match display_audit_state {
-                    DisplayRequestAuditState::Asserted => {
-                        // OS DISPLAY request asserted cleanly by media player
-                    }
-                    DisplayRequestAuditState::NotAsserted => {
-                        let countdown_decaying = match countdown_secs {
-                            Some(cd) => cd < 15,
-                            None => false,
-                        };
-                        if countdown_decaying {
-                            self.premature_sleep_detected = true;
-                            note.push_str("[ALERT: Premature Sleep Risk - Sound playing without OS DISPLAY request and timer decaying!] ");
-                        } else {
-                            note.push_str("[INFO: Protected by SmartGuard: Media Player did not assert OS DISPLAY, but SmartGuard actively intercepted sleep via WASAPI session] ");
-                        }
-                    }
-                    DisplayRequestAuditState::UnknownProbeUnavailable => {
-                        self.display_audit_unavailable = true;
-                        note.push_str("[INFO: OS DISPLAY Request Status: Unknown (powercfg /requests requires Administrator elevation)] ");
-                    }
-                }
+            self.video_heard_secs += 1;
+            if running_down {
+                self.video_unprotected_secs += 1;
+                note.push_str("[The countdown goes on although the video can be heard] ");
             }
         }
 
@@ -976,110 +963,158 @@ impl DiagnosticSession {
         }
     }
 
+    /// What the test looked at. Only something that was really measured passes or fails.
+    pub fn checks(&self) -> Vec<Check> {
+        let other_sound = self.external_audio_polluted_baseline;
+        let app = match self.external_audio_app.as_str() {
+            "" => "another program".to_string(),
+            app => crate::jobs::friendly_name(app),
+        };
+        let measured = |passed: bool| (!other_sound).then_some(passed);
+        let why = |passed: Option<bool>, yes: String, no: String| match passed {
+            Some(true) => yes,
+            Some(false) => no,
+            None if other_sound => format!(
+                "{} was already playing when the test began, so the countdown never started.",
+                app
+            ),
+            None => no,
+        };
+        let pause = "Pause music and videos, then run the test again.";
+        let what = "Look at What keeps it awake, or put the program on the ignore list.";
+        let blocker = match &self.quiet_blocker {
+            Some(b) => format!(
+                "This kept the PC awake although nothing was running: {}.",
+                b
+            ),
+            None => "The countdown did not go on in time.".to_string(),
+        };
+
+        let screen = measured(self.display_off_simulated_at.is_some());
+        let sleep = measured(self.sleep_simulated_at.is_some());
+        let job = measured(self.reverse_sleep_blocked_by_guard);
+        let after_job = measured(self.revert_pressure_verified);
+        let video = if self.video_heard_secs >= 3 {
+            Some(self.video_unprotected_secs * 10 <= self.video_heard_secs)
+        } else {
+            None
+        };
+        // Two minutes can be too short to see it, so only the longer test may fail here.
+        let after_video = match self.sleeps_after_video {
+            _ if self.video_heard_secs < 3 => None,
+            true => measured(true),
+            false if self.total_secs > 120 && self.chrome_detected => measured(false),
+            false => None,
+        };
+
+        vec![
+            Check {
+                passed: screen,
+                about: "Turning the screen off",
+                yes: "The screen would turn off when you leave",
+                no: "Something kept the screen on",
+                why: why(
+                    screen,
+                    format!("Saves about {:.0} W.", self.display_off_watt_drop),
+                    blocker.clone(),
+                ),
+                advice: if other_sound { pause } else { what },
+            },
+            Check {
+                passed: sleep,
+                about: "Going to sleep",
+                yes: "The PC would sleep when nothing is running",
+                no: "Something kept the PC awake",
+                why: why(
+                    sleep,
+                    format!(
+                        "The countdown went on without a break. Sleep saves about {:.0} W.",
+                        self.sleep_watt_drop
+                    ),
+                    blocker,
+                ),
+                advice: if other_sound { pause } else { what },
+            },
+            Check {
+                passed: job,
+                about: "Staying awake for a job",
+                yes: "The PC stays awake while a job is running",
+                no: "The PC would have slept while a job was running",
+                why: why(
+                    job,
+                    "A test job used the processor and the disk, and the countdown stopped."
+                        .to_string(),
+                    "A test job was running, but the countdown went on.".to_string(),
+                ),
+                advice: if other_sound {
+                    pause
+                } else {
+                    "Smart mode must be on. If it is, lower the limits under What keeps it awake."
+                },
+            },
+            Check {
+                passed: after_job,
+                about: "Sleeping after a job",
+                yes: "The countdown goes on after the job",
+                no: "The countdown did not go on after the job",
+                why: why(
+                    after_job,
+                    "The test job ended, and the countdown went on.".to_string(),
+                    "The test job ended, but something still kept the PC awake.".to_string(),
+                ),
+                advice: if other_sound {
+                    pause
+                } else {
+                    "History shows what it was."
+                },
+            },
+            Check {
+                passed: video,
+                about: "Staying awake for a video",
+                yes: "The PC stays awake while a video plays",
+                no: "The PC would have slept during a video",
+                why: match video {
+                    None => "The test video could not be heard, so there was nothing to measure."
+                        .to_string(),
+                    Some(_) => format!(
+                        "The video was heard for {} seconds. The countdown went on in {} of them.",
+                        self.video_heard_secs, self.video_unprotected_secs
+                    ),
+                },
+                advice: "The browser must be allowed to play sound, and the PC must be online.",
+            },
+            Check {
+                passed: after_video,
+                about: "Sleeping after a video",
+                yes: "The countdown goes on after the video",
+                no: "The countdown did not go on after the video",
+                why: match after_video {
+                    Some(true) => "The video was closed, and the countdown went on.".to_string(),
+                    Some(false) => {
+                        "The video was closed, but something still kept the PC awake.".to_string()
+                    }
+                    None => "There was not enough time or no video to see it.".to_string(),
+                },
+                advice: "The 5 minute test gives it more time.",
+            },
+        ]
+    }
+
     /// Synthesizes sensor metrics into diagnostic findings and a structured Markdown report.
     pub fn synthesize_report(&mut self, specs_report: &str, audio_devices_summary: &str) {
         let mut findings = Vec::new();
 
-        // 1. Reverse Sleep Prevention Test Result
-        if self.reverse_sleep_attempted {
-            if self.external_audio_polluted_baseline || self.reverse_sleep_inconclusive {
-                findings.push(DiagFinding {
-                    severity: DiagSeverity::Info,
-                    title: format!(
-                        "Reverse Sleep Test: Inconclusive (Pre-existing audio from '{}')",
-                        if self.external_audio_app.is_empty() { "Media Player" } else { &self.external_audio_app }
-                    ),
-                    description: format!(
-                        "External background audio was continuously active from '{}' starting in baseline through workload. While SmartGuard held the PC awake, the test could not isolate synthetic workload interception from continuous audio playback.",
-                        if self.external_audio_app.is_empty() { "Media Player" } else { &self.external_audio_app }
-                    ),
-                    recommendation: "To test pure synthetic workload protection, pause background media players and re-run the diagnostic.".to_string(),
-                });
-            } else if self.reverse_sleep_blocked_by_guard {
-                findings.push(DiagFinding {
-                    severity: DiagSeverity::Info,
-                    title: format!(
-                        "Reverse Sleep Test Passed: SmartGuard Blocked Sleep During Active Workload (at {}s)",
-                        self.reverse_sleep_test_sec.unwrap_or(0)
-                    ),
-                    description: "When an OS sleep trigger was simulated while an autonomous coding agent compile task was running (CPU bursts & scratch disk writes), SmartGuard's evaluator actively intercepted and blocked system sleep, preventing your ongoing compilation or rendering work from being interrupted.".to_string(),
-                    recommendation: "SmartGuard is operating with full reliability, ensuring multi-hour background agent tasks are never killed by premature system sleep.".to_string(),
-                });
-            } else {
-                findings.push(DiagFinding {
-                    severity: DiagSeverity::Critical,
-                    title: "Reverse Sleep Test Failed: System Sleep Was Not Blocked During Workload".to_string(),
-                    description: "During synthetic coding agent activity, the sleep countdown was not suspended. On standard OS power plans, this defect causes laptops and PCs to sleep in the middle of long compiles or renders.".to_string(),
-                    recommendation: "Ensure SmartGuard mode is enabled and check that the CPU Threshold and Disk Threshold in Watchdog & Presets are set appropriately.".to_string(),
-                });
-            }
-        }
-
-        // 2. Revert Pressure & Recovery Test Result
-        if self.revert_pressure_triggered {
-            if self.external_audio_polluted_baseline || self.revert_pressure_inconclusive {
-                findings.push(DiagFinding {
-                    severity: DiagSeverity::Info,
-                    title: format!(
-                        "Revert Pressure Recovery: Inconclusive (Pre-existing audio from '{}')",
-                        if self.external_audio_app.is_empty() { "Media Player" } else { &self.external_audio_app }
-                    ),
-                    description: format!(
-                        "Continuous background audio from '{}' held the sleep countdown awake throughout the test. Countdown delay was caused by valid media protection, not stalled recovery.",
-                        if self.external_audio_app.is_empty() { "Media Player" } else { &self.external_audio_app }
-                    ),
-                    recommendation: "Pause background playback to verify idle countdown resumption after workload completion.".to_string(),
-                });
-            } else if self.revert_pressure_verified {
-                findings.push(DiagFinding {
-                    severity: DiagSeverity::Info,
-                    title: "Revert Pressure & Recovery Test Passed: Idle Countdown Restored".to_string(),
-                    description: format!(
-                        "Once synthetic coding agent pressure terminated and load reverted to 0, CPU utilization returned to baseline idle ({:.1}% vs baseline median {:.1}%). SmartGuard detected task completion and smoothly resumed the sleep countdown without lingering orphan locks.",
-                        self.baseline_median_cpu + 4.0,
-                        self.baseline_median_cpu
-                    ),
-                    recommendation: "Workload cleanup and idle recovery operate cleanly.".to_string(),
-                });
-            } else {
-                findings.push(DiagFinding {
-                    severity: DiagSeverity::Warning,
-                    title: "Revert Pressure Recovery Stalled: Countdown Did Not Resume Promptly".to_string(),
-                    description: "After the synthetic workload ended, the watchdog countdown remained delayed. Background indexing, telemetry or driver locks may be lingering.".to_string(),
-                    recommendation: "Check Block History to identify which background process held the lock after workload completion.".to_string(),
-                });
-            }
-        }
-
-        // 3. Human vs Autonomous Agent Behavior Analysis
-        findings.push(DiagFinding {
-            severity: DiagSeverity::Info,
-            title: "Human vs. Autonomous Agent Behavior Analysis Verified".to_string(),
-            description: "Humans interact intermittently through physical mouse movement and keystrokes, which naturally reset OS idle timers. In contrast, autonomous coding agents (Antigravity, Claude Code, Cursor) and rendering jobs run passively for hours with ZERO human input. SmartGuard successfully kept the PC awake purely through background process, CPU, and disk metrics without requiring artificial mouse jiggling.".to_string(),
-            recommendation: "Your workstation is properly configured for unattended autonomous multi-hour background agent workflows.".to_string(),
-        });
-
-        // 4. Check for Premature Sleep (Laptop sleeps while watching movie)
-        if self.premature_sleep_detected {
+        for check in self.checks() {
+            let (severity, title) = match check.passed {
+                Some(true) => (DiagSeverity::Info, check.yes),
+                Some(false) => (DiagSeverity::Critical, check.no),
+                None => (DiagSeverity::Unclear, check.about),
+            };
             findings.push(DiagFinding {
-                severity: DiagSeverity::Critical,
-                title: "Premature Sleep Risk: Media Player Did Not Assert OS DISPLAY Request".to_string(),
-                description: "During media playback, audio was actively rendered through your speakers/headphones, but NO Windows DISPLAY power request was registered and the sleep countdown was actively decaying. On standard Windows power plans, the OS will put your laptop/PC to sleep mid-movie because it considers the machine idle!".to_string(),
-                recommendation: "Ensure Agent Power Guard's Smart Guard mode is ACTIVE. Smart Guard directly monitors WASAPI/CoreAudio sessions at the driver level, ensuring active media playback prevents premature sleep even when browser tabs fail to assert OS power requests.".to_string(),
-            });
-        } else if self.display_audit_unavailable {
-            findings.push(DiagFinding {
-                severity: DiagSeverity::Info,
-                title: "OS DISPLAY Request Audit: Inconclusive (Administrator Elevation Required)".to_string(),
-                description: "Agent Power Guard ran without Administrator elevation, so 'powercfg /requests' could not query the kernel power request table. However, SmartGuard's WASAPI driver-level session monitor actively guarded sleep during media playback.".to_string(),
-                recommendation: "To audit OS power request table assertions from Google Chrome or edge, launch Agent Power Guard as Administrator.".to_string(),
-            });
-        } else {
-            findings.push(DiagFinding {
-                severity: DiagSeverity::Info,
-                title: "Media Playback Protection Verified: Sleep Inhibited During Video".to_string(),
-                description: "SmartGuard verified that active video/audio streams cleanly prevent system sleep and display blanking.".to_string(),
-                recommendation: "Media protection is operating correctly.".to_string(),
+                severity,
+                title: title.to_string(),
+                description: check.why,
+                recommendation: check.advice.to_string(),
             });
         }
 
@@ -1113,37 +1148,6 @@ impl DiagnosticSession {
             });
         }
 
-        // 8. Verify System-Level Display-Off and Sleep Status
-        if let Some(sec) = self.display_off_simulated_at {
-            findings.push(DiagFinding {
-                severity: DiagSeverity::Info,
-                title: format!(
-                    "System Display-Off Trigger Verified at {}s (Saved -{:.1}W)",
-                    sec, self.display_off_watt_drop
-                ),
-                description: format!(
-                    "The watchdog evaluator successfully verified system-level display-off readiness at second {}. Monitored display power drop: -{:.1} Watts.",
-                    sec, self.display_off_watt_drop
-                ),
-                recommendation: "Display-off logic and monitor power-saving thresholds are fully operational.".to_string(),
-            });
-        }
-
-        if let Some(sec) = self.sleep_simulated_at {
-            findings.push(DiagFinding {
-                severity: DiagSeverity::Info,
-                title: format!(
-                    "System Standby Sleep Trigger Verified at {}s (Saved -{:.1}W)",
-                    sec, self.sleep_watt_drop
-                ),
-                description: format!(
-                    "All sleep conditions passed and system-level S3 Standby Sleep was triggered at second {}. Total workstation power drop: -{:.1} Watts.",
-                    sec, self.sleep_watt_drop
-                ),
-                recommendation: "Sleep engine readiness is fully operational without unexpected blockers.".to_string(),
-            });
-        }
-
         self.findings = findings;
         self.generated_report = self.build_markdown_report(specs_report, audio_devices_summary);
     }
@@ -1160,61 +1164,7 @@ impl DiagnosticSession {
             "**Diagnostic Duration:** {}s / {}s ({:?})\n",
             self.elapsed_secs, self.total_secs, self.duration_mode
         ));
-        md.push_str(&format!(
-            "**Reverse Sleep Test:** {}\n",
-            if self.reverse_sleep_inconclusive || self.external_audio_polluted_baseline {
-                format!(
-                    "INCONCLUSIVE (Pre-existing audio active from '{}')",
-                    if self.external_audio_app.is_empty() {
-                        "Media Player"
-                    } else {
-                        &self.external_audio_app
-                    }
-                )
-            } else if self.reverse_sleep_attempted {
-                if self.reverse_sleep_blocked_by_guard {
-                    format!(
-                        "PASSED (Sleep blocked during workload at {}s)",
-                        self.reverse_sleep_test_sec.unwrap_or(0)
-                    )
-                } else {
-                    "FAILED (Sleep was not blocked during workload)".to_string()
-                }
-            } else {
-                "Skipped".to_string()
-            }
-        ));
-        md.push_str(&format!(
-            "**Revert Pressure Test:** {}\n",
-            if self.revert_pressure_inconclusive || self.external_audio_polluted_baseline {
-                format!(
-                    "INCONCLUSIVE (Pre-existing audio active from '{}')",
-                    if self.external_audio_app.is_empty() {
-                        "Media Player"
-                    } else {
-                        &self.external_audio_app
-                    }
-                )
-            } else if self.revert_pressure_triggered {
-                if self.revert_pressure_verified {
-                    "PASSED (Workload cleared, countdown resumed)".to_string()
-                } else {
-                    "WARNING (Countdown delayed after workload)".to_string()
-                }
-            } else {
-                "Skipped".to_string()
-            }
-        ));
-        md.push_str(&format!(
-            "**Simulated Triggers:** Display-Off: {} | Standby Sleep: {}\n\n",
-            self.display_off_simulated_at
-                .map(|s| format!("Triggered at {}s (-{:.1}W)", s, self.display_off_watt_drop))
-                .unwrap_or_else(|| "Not reached".to_string()),
-            self.sleep_simulated_at
-                .map(|s| format!("Triggered at {}s (-{:.1}W)", s, self.sleep_watt_drop))
-                .unwrap_or_else(|| "Not reached".to_string()),
-        ));
-
+        md.push('\n');
         md.push_str("## 1. System Hardware & Watt Specification\n\n");
         md.push_str(specs_report);
         md.push_str("\n\n");
@@ -1230,37 +1180,12 @@ impl DiagnosticSession {
             ));
         }
 
-        md.push_str("## 3. Reverse Sleep Prevention & Revert Pressure Testing\n\n");
-        md.push_str("- **Workload Simulation:** Autonomous Coding Agent (Compiling AST, code generation, package downloads, temp scratch writes).\n");
-        md.push_str(&format!(
-            "- **Reverse Sleep Attempt:** Evaluated at second {}: {}\n",
-            self.reverse_sleep_test_sec.unwrap_or(0),
-            if self.external_audio_polluted_baseline || self.reverse_sleep_inconclusive {
-                "INCONCLUSIVE. External audio was active throughout baseline and workload, preventing isolated evaluation of synthetic load."
-            } else if self.reverse_sleep_blocked_by_guard {
-                "SUCCESS. SmartGuard intercepted and blocked the simulated sleep attempt while the agent compile task was running."
-            } else {
-                "FAILURE. Watchdog allowed sleep countdown during active workload."
-            }
-        ));
-        md.push_str(&format!(
-            "- **Revert Pressure Recovery:** Evaluated at second {}: {}\n\n",
-            self.revert_pressure_sec.unwrap_or(0),
-            if self.external_audio_polluted_baseline || self.revert_pressure_inconclusive {
-                "INCONCLUSIVE. Continuous background audio held countdown awake; workload recovery could not be evaluated independently."
-            } else if self.revert_pressure_verified {
-                "SUCCESS. Synthetic load cleared, CPU/Disk returned to idle, and sleep countdown resumed smoothly without zombie locks."
-            } else {
-                "WARNING. Watchdog countdown did not resume promptly after load ended."
-            }
-        ));
-
-        md.push_str("## 4. Audio & Microphone Subsystem Endpoints\n\n");
+        md.push_str("## 3. Audio & Microphone Subsystem Endpoints\n\n");
         md.push_str(audio_devices_summary);
         md.push_str("\n\n");
 
         md.push_str(
-            "## 5. Sensor, Workload & Watt Profile Timeline (Sampled Every 5s + Events)\n\n",
+            "## 4. Sensor, Workload & Watt Profile Timeline (Sampled Every 5s + Events)\n\n",
         );
         md.push_str("| Sec | Phase | Est Watts | Watt Drop | Workload | Sleep CD | Display Trig | Sleep Trig | Audio / Mic | Audio App | Active Blockers | Notes |\n");
         md.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
@@ -1354,16 +1279,7 @@ impl DiagnosticSession {
             }
         }
 
-        md.push_str(
-            "\n## 6. Root Cause Analysis: Human vs Autonomous Coding Agent Power Needs\n\n",
-        );
-        md.push_str("> **WHY STANDARD OS POWER MANAGEMENT BREAKS CODING AGENTS & RENDERS:**\n");
-        md.push_str("> Operating systems like Windows 11/10 and macOS calculate system idle solely by measuring the elapsed time since the last physical human keyboard stroke or mouse movement.\n");
-        md.push_str("> When you launch an autonomous AI coding agent (e.g., Antigravity, Claude Code, Cursor) or trigger a video export in Premiere Pro, the user steps away. The computer continues heavy background processing, but because there is zero human input, the operating system assumes the computer is abandoned and enters S3 sleep mid-job, corrupting compilation caches and aborting builds!\n");
-        md.push_str(">\n");
-        md.push_str("> **How Agent Power Guard Fixes This:**\n");
-        md.push_str("> Agent Power Guard intercepts active compilers, git operations, node/python processes, and disk/CPU thresholds at the kernel level. As proven in Phase 2 Reverse Testing, SmartGuard holds the sleep timer indefinitely while tasks run, and automatically resumes sleep countdowns once tasks conclude (Revert Pressure Phase).\n\n");
-
+        md.push('\n');
         md.push_str("---\n*Report generated by Agent Power Guard Autonomous Diagnostic Engine*\n");
         md
     }
@@ -1375,9 +1291,13 @@ impl DiagnosticSession {
         cpu_summary: &str,
         gpu_summary: &str,
     ) -> String {
+        // The first thing that is wrong, if anything is
+        let bad = |f: &&DiagFinding| !matches!(f.severity, DiagSeverity::Info);
         let first_finding = self
             .findings
-            .first()
+            .iter()
+            .find(bad)
+            .or(self.findings.first())
             .map(|f| format!("{} {}", f.severity.badge(), f.title))
             .unwrap_or_else(|| "Diagnostic Findings".to_string());
 
@@ -1388,8 +1308,6 @@ impl DiagnosticSession {
              - **Operating System:** {}\n\
              - **Hardware Specs:** CPU: {} | GPU: {}\n\
              - **Diagnostic Duration:** {}s ({:?})\n\
-             - **Reverse Sleep Test:** {}\n\
-             - **Revert Pressure Recovery:** {}\n\
              - **Observed Issue:** {}\n\n\
              ### 2. Full Diagnostic Report\n\
              > [!IMPORTANT]\n\
@@ -1405,16 +1323,6 @@ impl DiagnosticSession {
             gpu_summary,
             self.total_secs,
             self.duration_mode,
-            if self.reverse_sleep_blocked_by_guard {
-                "PASSED (Sleep blocked during task)"
-            } else {
-                "FAILED"
-            },
-            if self.revert_pressure_verified {
-                "PASSED (Countdown resumed)"
-            } else {
-                "PENDING"
-            },
             first_finding
         );
 
@@ -2102,7 +2010,7 @@ mod tests {
             let disk = if s < 50 { 8000.0 } else { 50.0 };
             session.tick_1s(
                 if s < 50 { 5 } else { 25 },
-                if s < 50 { None } else { Some(120) },
+                if s < 50 { None } else { Some(180 - s) },
                 if s < 50 { "Active Work" } else { "Idle" },
                 &[],
                 false,
@@ -2129,6 +2037,79 @@ mod tests {
         }
         assert!(session.revert_pressure_triggered);
         assert!(session.revert_pressure_verified);
+    }
+
+    /// Runs the 2 minute test. `at` gives countdown, blockers and whether the video is heard.
+    fn run(at: impl Fn(u32) -> (u32, Vec<String>, bool)) -> DiagnosticSession {
+        let mut session = DiagnosticSession::new();
+        session.start(1000, DiagDurationMode::Rapid120s);
+        for s in 1..=120 {
+            let (countdown, blockers, sound) = at(s);
+            session.tick_1s(
+                20 + s,
+                Some(countdown),
+                "",
+                &blockers,
+                sound,
+                if sound { 0.3 } else { 0.0 },
+                "chrome.exe",
+                false,
+                0.0,
+                DisplayRequestAuditState::NotAsserted,
+                false,
+                5.0,
+                1.0,
+                10.0,
+                50.0,
+                5.0,
+                5.0,
+                105.0,
+                74.0,
+                3.0,
+                blockers.is_empty() && !sound,
+                false,
+                "Specs",
+                "Audio",
+            );
+        }
+        assert_eq!(session.phase, DiagnosticPhase::Completed);
+        session
+    }
+
+    fn passed(session: &DiagnosticSession) -> Vec<Option<bool>> {
+        session.checks().iter().map(|c| c.passed).collect()
+    }
+
+    #[test]
+    fn a_healthy_pc_passes_everything() {
+        let session = run(|s| match s {
+            26..=52 => (180, vec!["Known job: Cargo".to_string()], false),
+            72..=104 => (180, vec!["Playing: Chrome".to_string()], true),
+            _ => (180 - s, Vec::new(), false),
+        });
+        assert_eq!(passed(&session), [Some(true); 6]);
+        assert!(!session.generated_report.contains("[NOT MEASURED]"));
+    }
+
+    #[test]
+    fn nothing_is_green_that_was_not_measured() {
+        // The video never started, and the countdown went on during the job.
+        let session = run(|s| (180 - s, Vec::new(), false));
+        let result = passed(&session);
+        assert_eq!(result[2], Some(false));
+        assert_eq!(result[4..], [None, None]);
+        assert!(session.generated_report.contains("[NOT MEASURED]"));
+
+        // Something keeps the PC awake all the time.
+        let session = run(|_| (180, vec!["Disk: backup".to_string()], false));
+        let result = passed(&session);
+        assert_eq!(result[..2], [Some(false), Some(false)]);
+        assert_eq!(result[3], Some(false));
+        assert!(session.generated_report.contains("Disk: backup"));
+
+        // Music was already playing.
+        let session = run(|_| (180, vec!["Playing: Spotify".to_string()], true));
+        assert_eq!(passed(&session)[..4], [None; 4]);
     }
 
     #[test]

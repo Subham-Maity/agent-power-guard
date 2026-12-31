@@ -87,6 +87,12 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
             &mut c.notify_on_sleep_imminent,
         );
         changed |= toggle_setting(ui, "The PC woke up", "", &mut c.notify_on_pc_woke);
+        changed |= toggle_setting(
+            ui,
+            "An agent waits for your answer",
+            "Sent when nobody is at the PC.",
+            &mut c.notify_on_agent_waiting,
+        );
         changed |= toggle_setting(ui, "An agent is done", "", &mut c.notify_on_lease_ended);
         let mut hours = |ui: &mut egui::Ui, title: &str, on: &mut bool, h: &mut u32| {
             setting(ui, title, "", |ui| {

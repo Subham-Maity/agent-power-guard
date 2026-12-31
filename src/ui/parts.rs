@@ -225,6 +225,33 @@ pub fn toggle_setting(ui: &mut Ui, title: &str, about: &str, on: &mut bool) -> b
     changed
 }
 
+/// A list of times. 0 is the last entry and means that there is no limit.
+pub fn choose_minutes(
+    ui: &mut Ui,
+    id: &str,
+    minutes: &mut u32,
+    choices: &[u32],
+    no_limit: &str,
+) -> bool {
+    let show = |m: u32| match m {
+        0 => no_limit.to_string(),
+        1..60 => format!("{} minutes", m),
+        60 => "1 hour".to_string(),
+        m if m % 60 == 0 => format!("{} hours", m / 60),
+        m => format!("{} h {} min", m / 60, m % 60),
+    };
+    let before = *minutes;
+    egui::ComboBox::from_id_salt(id)
+        .width(180.0)
+        .selected_text(show(before))
+        .show_ui(ui, |ui| {
+            for m in choices.iter().copied().chain([0]) {
+                ui.selectable_value(minutes, m, show(m));
+            }
+        });
+    *minutes != before
+}
+
 pub fn line(ui: &mut Ui) {
     let t = pal(ui);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());

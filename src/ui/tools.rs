@@ -22,7 +22,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
         local.links_read = Some(Instant::now());
     }
 
-    let working: Vec<String> = s.agent_reports.values().map(|r| r.name.clone()).collect();
+    let working = s.agent_reports.lines();
     if !working.is_empty() {
         card(ui, |ui| {
             card_title(ui, "Working now");
@@ -61,7 +61,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
                     if button(ui, "Connect again", Kind::Primary).clicked() {
                         act = Some(true);
                     }
-                    status_dot(ui, t.accent, "Points to another copy");
+                    status_dot(ui, t.accent, "New version, connect once more");
                 }
                 _ => {
                     if button(ui, "Connect", Kind::Primary).clicked() {
@@ -92,6 +92,24 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
         hint(
             ui,
             "Connect adds one entry to the tool's own settings file and keeps a copy of the old file next to it. Disconnect takes only that entry out.",
+        );
+    });
+
+    card(ui, |ui| {
+        card_title(ui, "When an agent asks you something");
+        setting(
+            ui,
+            "Stay awake for",
+            "Then the PC may sleep. Choose the last one if you answer from your phone.",
+            |ui| {
+                s.config_dirty |= choose_minutes(
+                    ui,
+                    "Stay awake for",
+                    &mut s.config.agent_wait_mins,
+                    &[5, 15, 30, 60, 120],
+                    "Until I answer",
+                );
+            },
         );
     });
 

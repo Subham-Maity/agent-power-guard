@@ -502,14 +502,7 @@ impl AgentPowerGuardApp {
             );
         }
         if s.media_prompt_active {
-            let app = jobs::friendly_name(&s.media_prompt_app);
-            notice(
-                ui,
-                &format!("{} is still playing. Keep the PC awake?", app),
-                |ui| {
-                    media_buttons(ui, s);
-                },
-            );
+            notice(ui, &media_question(s), |ui| media_buttons(ui, s));
         }
         if let Some(path) = s.update_downloaded_path.clone() {
             let version = s.update_downloaded_version.clone().unwrap_or_default();
@@ -632,17 +625,23 @@ fn notice(ui: &mut egui::Ui, text: &str, actions: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(8.0);
 }
 
+fn media_question(s: &SharedState) -> String {
+    let app = jobs::friendly_name(&s.media_prompt_app);
+    if s.media_prompt_answered {
+        format!("{} keeps playing", app)
+    } else {
+        format!("{} is still playing. Still there?", app)
+    }
+}
+
 fn media_buttons(ui: &mut egui::Ui, s: &mut SharedState) {
-    if button(ui, "Keep awake", Kind::Primary).clicked() {
+    if button(ui, "Keep playing", Kind::Primary).clicked() {
         s.apply_media_action(MediaPromptAction::KeepAwake);
     }
     if button(ui, "Sleep now", Kind::Normal).clicked()
         && s.apply_media_action(MediaPromptAction::SleepNow)
     {
         sleep_soon();
-    }
-    if button(ui, "Hide", Kind::Normal).clicked() {
-        s.apply_media_action(MediaPromptAction::Hide);
     }
 }
 
@@ -708,9 +707,15 @@ impl eframe::App for AgentPowerGuardApp {
                 move |ui, _class| {
                     egui::CentralPanel::default_margins().show(ui, |ui| {
                         let mut s = state.lock().unwrap();
-                        let app = jobs::friendly_name(&s.media_prompt_app);
-                        ui.label(heavy(format!("{} is still playing", app), 15.0));
-                        hint(ui, "You have been away. Keep the PC awake until it ends?");
+                        ui.label(heavy(media_question(&s), 15.0));
+                        hint(
+                            ui,
+                            if s.media_prompt_answered {
+                                "The sound is back. Nothing else to do."
+                            } else {
+                                "The sound goes down slowly. Move the mouse and it is back."
+                            },
+                        );
                         ui.add_space(6.0);
                         ui.horizontal(|ui| media_buttons(ui, &mut s));
                     });

@@ -69,7 +69,6 @@ pub enum UserIntent {
     },
     PassiveMedia {
         app: String,
-        locked: bool,
     },
     ActiveWork {
         summary: String,
@@ -99,7 +98,7 @@ impl UserIntent {
             UserIntent::GuardOff => "Off".to_string(),
             UserIntent::ExplicitHold { reason } => format!("On hold: {}", reason),
             UserIntent::MeetingLive { app } => format!("In a call ({})", friendly_name(app)),
-            UserIntent::PassiveMedia { app, .. } => format!("Playing ({})", friendly_name(app)),
+            UserIntent::PassiveMedia { app } => format!("Playing ({})", friendly_name(app)),
             UserIntent::ActiveWork { summary } => format!("Working: {}", summary),
             UserIntent::HumanActive => "You're using the PC".to_string(),
             UserIntent::IdleReady => "Nothing is running".to_string(),
@@ -111,15 +110,14 @@ impl UserIntent {
 pub enum MediaPromptAction {
     KeepAwake,
     SleepNow,
-    Hide,
 }
 
 impl MediaPromptAction {
     pub fn from_api_str(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
-            "keep" | "keep_awake" | "keepawake" => Some(Self::KeepAwake),
+            // "hide" comes from pages of older versions.
+            "keep" | "keep_awake" | "keepawake" | "hide" => Some(Self::KeepAwake),
             "sleep" | "sleep_now" | "sleepnow" => Some(Self::SleepNow),
-            "hide" | "dismiss" => Some(Self::Hide),
             _ => None,
         }
     }
@@ -234,8 +232,6 @@ pub struct MediaSessionSnapshot {
     pub smtc_paused_or_stopped: bool,
     pub smtc_app: String,
     pub smtc_title: String,
-    /// Stable lock key built ONLY from source app + session/PID identity (never track title).
-    pub session_key: String,
 }
 
 impl MediaSessionSnapshot {
@@ -312,6 +308,7 @@ impl BlockerInfo {
             (4, _) => "The processor was busy".to_string(),
             (5, _) => format!("{} was reading or writing files", self.who),
             (6, _) => "Something was using the network".to_string(),
+            (9, _) if self.ignore_target.is_none() => "A program kept the screen on".to_string(),
             (9, _) => format!("{} was showing a video", self.who),
             (11, "Call") => format!("You were in a call ({})", friendly_name(&self.who)),
             (11, _) => format!("{} was recording", friendly_name(&self.who)),
@@ -448,13 +445,26 @@ pub fn get_info_guide_sections() -> Vec<GuideSection> {
             body: "Jobs: known programs that are really working, such as Claude, Node, Cargo, Python, FFmpeg, Ollama, Blender or Premiere. Programs that are only open do not count.\n\
                    Agents: coding tools that report when they start and finish.\n\
                    Downloads, a busy processor, a busy disk and a busy network.\n\
-                   Calls and recordings, and anything that is playing.\n\
+                   Calls and recordings, films, music and games, also with a controller.\n\
                    Graphics card load is shown on the dashboard but never keeps the PC awake, because the desktop itself always uses it.",
         },
         GuideSection {
             title: "Screen and PC are separate",
             body: "During a job the screen still turns off, and only the PC stays awake. During a video or a call the screen stays on too. \
-                   Programs that hold on to the screen without making a sound for a minute are ignored.",
+                   In a full-screen window nobody has to touch the PC for 15 minutes. \
+                   A program that keeps the screen on without a sound counts for half an hour.",
+        },
+        GuideSection {
+            title: "Music and films",
+            body: "Nobody can see from a PC whether you are still listening. So after 2 hours of music or 4 hours of film without a touch, the app asks. \
+                   The sound goes down slowly for 2 minutes. Move the mouse, press a key or change the volume and it is back at once.\n\
+                   If nobody reacts, the PC sleeps. A new song does not count as you, because players start the next one by themselves. \
+                   You can change both times under What keeps it awake.",
+        },
+        GuideSection {
+            title: "When an agent asks you something",
+            body: "A connected coding tool says when it waits for your answer. You get a message, and the PC stays awake for 15 more minutes. \
+                   If you answer from your phone, choose Until I answer under Coding tools.",
         },
         GuideSection {
             title: "Short bursts",
@@ -466,7 +476,8 @@ pub fn get_info_guide_sections() -> Vec<GuideSection> {
             body: "1. The Dashboard names what is keeping it awake. If that program should not count, choose Ignore next to it.\n\
                    2. Check that the mode is Automatic.\n\
                    3. The History page lists what kept the PC awake while you were away.\n\
-                   4. Without administrator rights, Windows does not tell apps who is asking for the screen. The app then judges by sound.",
+                   4. If it says that a program keeps the screen on, close open video pages. \
+                   Started as administrator, the app can also name that program.",
         },
     ]
 }

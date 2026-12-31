@@ -76,9 +76,8 @@
   <section class="card notice" id="media" hidden>
     <h2 id="media-text"></h2>
     <div class="choices">
-      <button class="primary" data-do="/api/media_prompt?action=keep">Keep awake</button>
+      <button class="primary" data-do="/api/media_prompt?action=keep">Keep playing</button>
       <button data-do="/api/media_prompt?action=sleep">Sleep now</button>
-      <button data-do="/api/media_prompt?action=hide">Hide</button>
     </div>
   </section>
 
@@ -236,7 +235,7 @@ function draw(s) {
   $('bar').hidden = !counting;
   $('bar').firstElementChild.style.width = 100 * s.countdown_secs / Math.max(1, s.countdown_max) + '%';
   $('media').hidden = !s.media.prompt_active;
-  $('media-text').textContent = `${s.media.app} is still playing. Keep the PC awake?`;
+  $('media-text').textContent = `${s.media.app} is still playing. Still there?`;
 
   const reasons = s.operational_mode === 'smart_guard' ? s.structured_blockers.filter((b) => b.condition !== 1) : [];
   $('reasons').replaceChildren(...reasons.map((b) => {
