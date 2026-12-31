@@ -134,61 +134,46 @@ pub enum DiagnosticPhase {
 impl DiagnosticPhase {
     pub fn label(&self) -> &'static str {
         match self {
-            DiagnosticPhase::Idle => "Standby",
-            DiagnosticPhase::Arming => "Arming & Input Check",
-            DiagnosticPhase::Phase1Baseline => "Phase 1: Baseline Idle",
-            DiagnosticPhase::Phase2SyntheticPressure => {
-                "Phase 2: Synthetic Workload & Reverse Test"
-            }
-            DiagnosticPhase::Phase3RevertPressure => "Phase 3: Revert Pressure & Recovery",
-            DiagnosticPhase::Phase4PrimaryMedia => "Phase 4: Primary Media Stream",
-            DiagnosticPhase::Phase5SecondaryMedia => "Phase 5: Secondary Background Stream",
-            DiagnosticPhase::Phase6AudioMicRelease => "Phase 6: Audio/Mic Release & Driver Check",
-            DiagnosticPhase::Phase7HumanBehavior => "Phase 7: Human Behavior Analysis",
-            DiagnosticPhase::Phase8Synthesis => "Phase 8: Synthesis & Diagnosis",
-            DiagnosticPhase::Completed => "Completed",
-            DiagnosticPhase::Cancelled => "Cancelled",
+            DiagnosticPhase::Idle => "Ready",
+            DiagnosticPhase::Arming => "Getting ready",
+            DiagnosticPhase::Phase1Baseline => "1. The PC at rest",
+            DiagnosticPhase::Phase2SyntheticPressure => "2. A job is running",
+            DiagnosticPhase::Phase3RevertPressure => "3. The job is done",
+            DiagnosticPhase::Phase4PrimaryMedia => "4. A video plays",
+            DiagnosticPhase::Phase5SecondaryMedia => "5. Music in a second tab",
+            DiagnosticPhase::Phase6AudioMicRelease => "6. The video is closed",
+            DiagnosticPhase::Phase7HumanBehavior => "7. Work without a person",
+            DiagnosticPhase::Phase8Synthesis => "8. Report",
+            DiagnosticPhase::Completed => "Done",
+            DiagnosticPhase::Cancelled => "Stopped",
         }
     }
 
     pub fn description(&self) -> &'static str {
         match self {
-            DiagnosticPhase::Idle => {
-                "Select duration and click 'I Agree (Hands-Off) — Start Diagnostic'."
-            }
-            DiagnosticPhase::Arming => {
-                "Hands off keyboard & mouse. Calibrating baseline sensors and verifying 0 human input..."
-            }
+            DiagnosticPhase::Idle | DiagnosticPhase::Cancelled => "Press Start to run the test.",
+            DiagnosticPhase::Arming => "Take your hands off the keyboard and mouse.",
             DiagnosticPhase::Phase1Baseline => {
-                "Verifying baseline idle sleep countdown, checking background daemon I/O and baseline power draw."
+                "Measures the PC while nothing happens and checks that the countdown runs."
             }
             DiagnosticPhase::Phase2SyntheticPressure => {
-                "Ramping synthetic pressure (Autonomous Coding Agent & Render simulation: CPU compile bursts & disk cache writes). Executing Reverse Sleep Prevention Test!"
+                "Makes some work, like a build, and checks that the app would not let the PC sleep."
             }
             DiagnosticPhase::Phase3RevertPressure => {
-                "Reverting synthetic pressure to 0. Verifying CPU/GPU return to baseline and confirming idle timer resumes sleep countdown."
+                "Stops the work and checks that the countdown starts again."
             }
             DiagnosticPhase::Phase4PrimaryMedia => {
-                "Triggering primary test video stream. Validating audio endpoints, SMTC, and OS DISPLAY keep-awake assertions."
+                "Opens a video in the browser and checks that the screen would stay on."
             }
-            DiagnosticPhase::Phase5SecondaryMedia => {
-                "Triggering secondary background stream. Testing concurrent audio sessions and multi-tab keep-awake behavior."
-            }
+            DiagnosticPhase::Phase5SecondaryMedia => "Adds a second sound in the background.",
             DiagnosticPhase::Phase6AudioMicRelease => {
-                "Evaluating audio/mic session release. Verifying drivers and browser tabs release sound pipelines without zombie locks."
+                "Closes the video and checks that no program keeps the screen on afterwards."
             }
             DiagnosticPhase::Phase7HumanBehavior => {
-                "Analyzing human input responsiveness vs non-human autonomous coding agent background persistence."
+                "Checks that background work counts without anyone at the keyboard."
             }
-            DiagnosticPhase::Phase8Synthesis => {
-                "Synthesizing full sensor timeline, reverse testing results, and watt profile into report."
-            }
-            DiagnosticPhase::Completed => {
-                "Diagnostic complete! Review findings below, copy report, or submit 1-click issue to GitHub."
-            }
-            DiagnosticPhase::Cancelled => {
-                "Diagnostic run was cancelled. Click Start to run a new diagnostic."
-            }
+            DiagnosticPhase::Phase8Synthesis => "Puts the results together.",
+            DiagnosticPhase::Completed => "The report is below.",
         }
     }
 
@@ -425,7 +410,6 @@ pub struct DiagnosticSession {
     pub input_shield_active: bool,
     pub input_shield_nudges_filtered: u32,
     pub current_phase_sec_remaining: u32,
-    pub bg_activity_desc: String,
     // Dynamic Baseline & Tri-State Test State:
     pub baseline_cpu_samples: Vec<f32>,
     pub baseline_median_cpu: f32,
@@ -476,7 +460,6 @@ impl Default for DiagnosticSession {
             input_shield_active: false,
             input_shield_nudges_filtered: 0,
             current_phase_sec_remaining: 0,
-            bg_activity_desc: "Diagnostic engine is standing by.".to_string(),
             baseline_cpu_samples: Vec::new(),
             baseline_median_cpu: 10.0,
             external_audio_polluted_baseline: false,
@@ -536,7 +519,6 @@ impl DiagnosticSession {
         self.input_shield_active = self.input_shield_enabled;
         self.input_shield_nudges_filtered = 0;
         self.current_phase_sec_remaining = if mode.total_seconds() <= 120 { 5 } else { 10 };
-        self.bg_activity_desc = "Arming & Calibrating: Hands off keyboard & mouse...".to_string();
         self.baseline_cpu_samples.clear();
         self.baseline_median_cpu = 10.0;
         self.external_audio_polluted_baseline = false;
@@ -556,8 +538,6 @@ impl DiagnosticSession {
         self.media_close_requested = true;
         close_diag_media_tabs();
         InputShield::release_shield();
-        self.bg_activity_desc =
-            "Diagnostic cancelled: all media tabs closed & workloads halted.".to_string();
         self.status_banner = format!("Diagnostic cancelled: {}", reason);
     }
 
@@ -573,9 +553,6 @@ impl DiagnosticSession {
             let p5_end = if self.total_secs <= 120 { 105 } else { 230 };
             self.elapsed_secs = p5_end;
             self.phase = DiagnosticPhase::Phase6AudioMicRelease;
-            self.bg_activity_desc =
-                "Media tab closed early by user: entering Phase 6 audio release verification."
-                    .to_string();
         }
     }
 
@@ -698,28 +675,6 @@ impl DiagnosticSession {
             _ => total,
         };
         self.current_phase_sec_remaining = phase_end.saturating_sub(sec);
-
-        // Update real-time background activity inspector description
-        self.bg_activity_desc = match next_phase {
-            DiagnosticPhase::Idle => "Diagnostic suite standing by.".to_string(),
-            DiagnosticPhase::Arming => format!("Arming & Input Check: Please keep hands off ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase1Baseline => format!("Phase 1: Baseline Idle Monitoring — Verifying natural sleep countdown ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase2SyntheticPressure => format!("Phase 2: Synthetic Workload Active (Coding Agent Compile/Disk & Reverse Sleep Test) ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase3RevertPressure => format!("Phase 3: Revert Pressure Recovery — Verifying CPU/GPU return to baseline <8% ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase4PrimaryMedia => {
-                let close_in = (p5_end + 1).saturating_sub(sec);
-                format!("Phase 4: Playing Big Buck Bunny 4K in Chrome (Tab auto-closes at Phase 6 in {}s)", close_in)
-            }
-            DiagnosticPhase::Phase5SecondaryMedia => {
-                let close_in = (p5_end + 1).saturating_sub(sec);
-                format!("Phase 5: Secondary Background Media Stream in Chrome (Tab auto-closes in {}s)", close_in)
-            }
-            DiagnosticPhase::Phase6AudioMicRelease => format!("Phase 6: Media Tab Closed — Verifying audio pipelines release without zombie locks ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase7HumanBehavior => format!("Phase 7: Human Input vs Autonomous Coding Agent persistence check ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Phase8Synthesis => format!("Phase 8: Synthesizing complete sensor timeline & watt profile ({}s remaining)", self.current_phase_sec_remaining),
-            DiagnosticPhase::Completed => "Diagnostic Complete: Full report generated.".to_string(),
-            DiagnosticPhase::Cancelled => "Diagnostic Cancelled: Media tabs closed & workloads halted.".to_string(),
-        };
 
         // Track accidental human input interruption during hands-off test
         if sec > 3 && idle_secs < 2 {

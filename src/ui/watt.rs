@@ -970,7 +970,7 @@ fn render_spec_bubble_category(
 ) -> bool {
     let mut changed = false;
     let (fill, stroke, text_col) = spec_bubble_colors(dark, accent);
-    let remove_col = t.text;
+    let remove_col = pal(ui).text;
     let max_row_w = (ui.available_width() - 6.0).max(220.0);
 
     ui.horizontal(|ui| {

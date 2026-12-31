@@ -23,8 +23,8 @@ use crate::intent::{
 };
 use crate::jobs::{friendly_name, RunningJob};
 use crate::signal::{
-    AdaptiveBaselineSuggester, MicSignalState, ProbeHealth, SignalFilter, SignalFilterConfig,
-    SignalState, SuggestedThresholds,
+    AdaptiveBaselineSuggester, MicSignalState, SignalFilter, SignalFilterConfig, SignalState,
+    SuggestedThresholds,
 };
 
 /// Plain subset of `AppConfig` needed for pure decision evaluation.
@@ -1896,6 +1896,7 @@ impl PendingBlocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signal::ProbeHealth;
 
     fn base_config() -> EvalConfig {
         EvalConfig::default()

@@ -4,16 +4,17 @@ import json
 import os
 import pathlib
 import random
+import shutil
 import subprocess
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 APP = "target/debug/agent-power-guard"
 OUT = pathlib.Path("preview")
-CONFIG = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config"))
-DATA = CONFIG / "agent-power-guard"
+DATA = pathlib.Path(tempfile.mkdtemp())
 NOW = int(time.time())
 OUT.mkdir(exist_ok=True)
-DATA.mkdir(parents=True, exist_ok=True)
 random.seed(4)
 
 reasons = [
@@ -48,23 +49,35 @@ for i in range(40):
 (pathlib.Path.home() / ".cursor").mkdir(exist_ok=True)
 
 
-def shoot(name, page, config, secs):
-    (DATA / "config.json").write_text(json.dumps(config))
+def shoot(job):
+    """Every picture gets its own screen, settings folder and port, so that they can run together."""
+    number, (name, page, config, secs) = job
+    home = pathlib.Path(tempfile.mkdtemp())
+    folder = home / "agent-power-guard"
+    shutil.copytree(DATA, folder)
+    (folder / "config.json").write_text(json.dumps(config | {"web_server_port": 50000 + number}))
+    env = os.environ | {"XDG_CONFIG_HOME": str(home), "DISPLAY": f":{50 + number}"}
+    screen = subprocess.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1120x900x24"], stderr=subprocess.DEVNULL)
+    time.sleep(1)
     with open(OUT / f"{name}.log", "w") as log:
-        app = subprocess.Popen([APP, "--page", page], stdout=log, stderr=log)
+        app = subprocess.Popen([APP, "--page", page], stdout=log, stderr=log, env=env)
         time.sleep(secs)
-        subprocess.run(["import", "-window", "root", str(OUT / f"{name}.png")], check=False)
-        print(name, "still running" if app.poll() is None else f"ended with {app.poll()}")
+        subprocess.run(["import", "-window", "root", str(OUT / f"{name}.png")], check=False, env=env)
+        ended = app.poll()
         app.kill()
         app.wait()
+    screen.kill()
+    crash = folder / "crash.log"
+    if crash.exists():
+        return f"{name}: {crash.read_text()}"
+    return None if ended is None else f"{name}: ended by itself with {ended}"
 
 
 extra = {"ignored_apps": ["wallpaper64.exe"], "advisor": "claude_code"}
-for page in ["dashboard", "history", "savings", "timing", "rules", "ignored", "tools", "remote", "alerts", "selftest", "app"]:
-    shoot(page, page, {"dark_mode": True} | (extra if page == "ignored" else {}), 25 if page == "dashboard" else 6)
-for page in ["dashboard", "history", "rules"]:
-    shoot(page + "-light", page, {"dark_mode": False}, 12)
-crash = DATA / "crash.log"
-if crash.exists():
-    print(crash.read_text())
-    raise SystemExit(1)
+pages = ["dashboard", "history", "savings", "timing", "rules", "ignored", "tools", "remote", "alerts", "selftest", "app"]
+jobs = [(p, p, {"dark_mode": True} | (extra if p == "ignored" else {}), 30 if p == "dashboard" else 12) for p in pages]
+jobs += [(p + "-light", p, {"dark_mode": False}, 12) for p in ["dashboard", "history", "rules"]]
+with ThreadPoolExecutor(4) as pool:
+    problems = [p for p in pool.map(shoot, enumerate(jobs)) if p]
+print("\n".join(problems) or "All pages opened.")
+raise SystemExit(1 if problems else 0)

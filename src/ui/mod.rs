@@ -581,7 +581,7 @@ impl AgentPowerGuardApp {
 
         if let Some((text, since)) = s.toast_message.clone() {
             if since.elapsed() < Duration::from_secs(5) {
-                egui::Area::new("toast".into())
+                egui::Area::new(egui::Id::new("toast"))
                     .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-22.0, -18.0))
                     .order(egui::Order::Foreground)
                     .interactable(false)

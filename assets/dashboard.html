@@ -1,1064 +1,337 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <meta name="theme-color" content="#0f141c">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="PowerGuard">
-  <link rel="manifest" href="/manifest.json">
-  <link rel="icon" type="image/png" href="/icon.png">
-  <link rel="apple-touch-icon" href="/icon.png">
-  <title>Agent Power Guard — Web & Mobile Dashboard</title>
-  <style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1417">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Power Guard">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" type="image/png" href="/icon.png">
+<link rel="apple-touch-icon" href="/icon.png">
+<title>Agent Power Guard</title>
+<style>
+  :root {
+    --ink: #0f1417; --panel: #151c20; --raised: #1d262b; --hover: #243037; --line: #2a363d;
+    --text: #e8eeef; --soft: #a9b6bb; --mute: #8a999f; --accent: #e3b567; --accent-deep: #3a3020;
+    --on-accent: #1c1508; --danger: #f0796b; --danger-deep: #3b2020; --good: #7ccba2; --mark: #c08c37;
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: light) {
     :root {
-      --bg: #0f141c;
-      --card-bg: #161d27;
-      --card-border: #232d3d;
-      --text: #e2e8f0;
-      --text-muted: #94a3b8;
-      --accent: #10b981;
-      --accent-glow: rgba(16, 185, 129, 0.25);
-      --danger: #ef4444;
-      --warning: #f59e0b;
-      --primary: #3b82f6;
+      --ink: #f3f1ec; --panel: #fff; --raised: #f0ede6; --hover: #e6e1d6; --line: #dcd6c9;
+      --text: #1c2427; --soft: #46545a; --mute: #64737a; --accent: #855b10; --accent-deep: #f5e8cd;
+      --on-accent: #fff; --danger: #b3372a; --danger-deep: #fae3e0; --good: #25744c; --mark: #8f651a;
+      color-scheme: light;
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
-    body { background-color: var(--bg); color: var(--text); padding: 16px; min-height: 100vh; }
-    .container { max-width: 768px; margin: 0 auto; }
-    header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
-    .logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.2rem; }
-    .logo span { color: var(--accent); }
-    .pulse-badge { display: flex; align-items: center; gap: 6px; background: rgba(16, 185, 129, 0.15); color: var(--accent); padding: 4px 10px; border-radius: 999px; font-size: 0.8rem; font-weight: 600; }
-    .pulse-dot { width: 8px; height: 8px; background: var(--accent); border-radius: 50%; animation: pulse 2s infinite; }
-    @keyframes pulse { 0% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(1.2); } 100% { opacity: 1; transform: scale(1); } }
-    
-    .card { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 14px; padding: 18px; margin-bottom: 16px; box-shadow: 0 4px 16px rgba(0,0,0,0.2); }
-    .hero { text-align: center; padding: 24px 16px; }
-    .countdown-ring { font-size: 2.8rem; font-weight: 800; font-variant-numeric: tabular-nums; margin: 12px 0; color: #fff; letter-spacing: -1px; }
-    .status-pill { display: inline-block; padding: 6px 14px; border-radius: 999px; font-size: 0.9rem; font-weight: 600; }
-    .status-passing { background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid #10b981; }
-    .status-blocked { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid #ef4444; }
-    .status-paused { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; border: 1px solid #64748b; }
-    
-    .blocker-msg { margin-top: 10px; font-size: 0.95rem; color: var(--text-muted); font-weight: 500; }
-    
-    .actions-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 16px; }
-    .btn { background: var(--card-border); color: #fff; border: none; padding: 12px 14px; border-radius: 10px; font-weight: 600; font-size: 0.95rem; cursor: pointer; transition: all 0.15s; display: flex; align-items: center; justify-content: center; gap: 8px; }
-    .btn:active { transform: scale(0.98); }
-    .btn-primary { background: var(--primary); }
-    .btn-danger { background: var(--danger); }
-    .btn-warning { background: var(--warning); color: #000; }
-    .btn-accent { background: var(--accent); color: #000; }
-    .btn-outline { background: transparent; border: 1px solid var(--card-border); }
-    
-    .section-title { font-size: 1.05rem; font-weight: 700; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; }
-    .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
-    @media (max-width: 520px) { .grid-2 { grid-template-columns: 1fr; } .actions-grid { grid-template-columns: 1fr; } }
-    
-    .metric-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 0.9rem; }
-    .metric-row:last-child { border-bottom: none; }
-    .metric-name { color: var(--text-muted); }
-    .metric-val { font-weight: 600; font-variant-numeric: tabular-nums; }
-    .tag-pass { color: var(--accent); }
-    .tag-block { color: var(--danger); }
-    
-    .energy-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: center; }
-    @media (max-width: 580px) { .energy-stats { grid-template-columns: repeat(2, 1fr); } }
-    .stat-box { background: rgba(0,0,0,0.25); padding: 12px 6px; border-radius: 8px; border: 1px solid var(--card-border); }
-    .stat-num { font-size: 1.25rem; font-weight: 700; color: var(--accent); }
-    .stat-lbl { font-size: 0.75rem; color: var(--text-muted); margin-top: 4px; }
-    
-    .wol-box { background: rgba(59, 130, 246, 0.1); border: 1px solid rgba(59, 130, 246, 0.3); border-radius: 10px; padding: 14px; margin-top: 8px; }
-    .code-pill { background: #000; padding: 4px 8px; border-radius: 6px; font-family: monospace; font-size: 0.9rem; color: #60a5fa; user-select: all; }
-    
-    .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #1e293b; color: #fff; padding: 10px 18px; border-radius: 999px; box-shadow: 0 4px 20px rgba(0,0,0,0.5); font-size: 0.9rem; font-weight: 600; border: 1px solid var(--card-border); pointer-events: none; opacity: 0; transition: opacity 0.2s; z-index: 1000; }
-    .toast.show { opacity: 1; }
-    .sparkline-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 6px; }
-    @media (max-width: 440px) { .sparkline-grid { grid-template-columns: 1fr; } }
-    .sparkline-item { background: rgba(0,0,0,0.25); border: 1px solid var(--card-border); border-radius: 8px; padding: 10px; }
-    .sparkline-meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 0.8rem; }
-    .sparkline-label { color: var(--text-muted); font-weight: 500; }
-    .sparkline-val { font-weight: 700; color: #fff; font-variant-numeric: tabular-nums; }
-    .sparkline-svg { width: 100%; height: 32px; display: block; overflow: visible; }
-
-    .proc-row { display: flex; justify-content: space-between; align-items: center; padding: 7px 0; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 0.85rem; }
-    .proc-row:last-child { border-bottom: none; }
-    .proc-info { display: flex; align-items: center; gap: 8px; font-family: monospace; font-size: 0.85rem; color: #cbd5e1; min-width: 0; }
-    .proc-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
-    .badge-agent { background: rgba(59, 130, 246, 0.2); color: #60a5fa; border: 1px solid #3b82f6; border-radius: 4px; padding: 1px 5px; font-size: 0.7rem; font-family: sans-serif; font-weight: 600; }
-    .badge-ignored { background: rgba(148, 163, 184, 0.2); color: #94a3b8; border: 1px solid #64748b; border-radius: 4px; padding: 1px 5px; font-size: 0.7rem; font-family: sans-serif; }
-    .btn-sm { background: var(--card-border); color: #e2e8f0; border: 1px solid #334155; padding: 3px 8px; border-radius: 6px; font-size: 0.75rem; cursor: pointer; font-weight: 500; transition: all 0.15s; white-space: nowrap; }
-    .btn-sm:hover { background: #334155; color: #fff; }
-    .btn-sm:active { transform: scale(0.96); }
-
-    @media (max-width: 380px) {
-      body { padding: 8px; }
-      .card { padding: 12px; }
-      .countdown-ring { font-size: 2.2rem; }
-      .btn { padding: 10px 10px; font-size: 0.85rem; }
-      .proc-name { max-width: 100px; }
-    }
-  </style>
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body { font: 15px/1.45 system-ui, "Segoe UI", sans-serif; background: var(--ink); color: var(--text);
+    padding: 16px max(16px, env(safe-area-inset-right)) 40px max(16px, env(safe-area-inset-left)); }
+  main { max-width: 760px; margin: 0 auto; display: grid; gap: 12px; }
+  header { max-width: 760px; margin: 0 auto 14px; display: flex; align-items: center; gap: 10px; }
+  header h1 { font-size: 19px; color: var(--accent); flex: 1; }
+  h2 { font-size: 15px; margin-bottom: 8px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .big { font-size: 25px; font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
+  .hint { color: var(--mute); font-size: 13px; }
+  .soft { color: var(--soft); }
+  .row { display: flex; align-items: center; gap: 10px; padding: 7px 0; }
+  .row + .row { border-top: 1px solid var(--line); }
+  .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; }
+  button { font: inherit; font-weight: 600; color: var(--text); background: var(--raised);
+    border: 1px solid var(--line); border-radius: 10px; min-height: 44px; padding: 8px 14px; cursor: pointer; }
+  button:hover { background: var(--hover); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button.on, button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  button.danger { background: var(--danger-deep); color: var(--danger); border-color: var(--danger-deep); }
+  button.small { min-height: 36px; font-size: 13px; padding: 4px 12px; }
+  input { font: inherit; color: var(--text); background: var(--raised); border: 1px solid var(--line);
+    border-radius: 10px; min-height: 44px; padding: 8px 12px; width: 100%; }
+  .graphs { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+  .graph .top { display: flex; justify-content: space-between; gap: 8px; }
+  .graph svg { width: 100%; height: 56px; display: block; margin-top: 6px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; }
+  .stats b { display: block; font-size: 20px; }
+  .notice { background: var(--accent-deep); border-color: var(--accent); }
+  .bar { height: 8px; border-radius: 4px; background: var(--raised); margin-top: 12px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--accent); border-radius: 4px; }
+  form { display: grid; gap: 8px; margin-top: 10px; }
+  #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--raised);
+    border: 1px solid var(--accent); border-radius: 10px; padding: 10px 16px; max-width: 90vw; }
+  [hidden] { display: none !important; }
+</style>
 </head>
 <body>
-  <div class="container">
-    <header>
-      <div class="logo">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
-        Agent Power <span>Guard</span>
-      </div>
-      <div style="display: flex; align-items: center; gap: 8px;">
-        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 0.78rem;" onclick="openGuideModal()">ℹ Guide</button>
-        <div class="pulse-badge">
-          <div class="pulse-dot"></div>
-          LIVE REMOTE
-        </div>
-      </div>
-    </header>
+<header><h1>Power Guard</h1><span class="hint" id="link">Connecting…</span></header>
+<main>
+  <section class="card notice" id="login" hidden>
+    <h2>This page needs your key</h2>
+    <p class="soft">Open "Phone and web" in the app and scan the code, or paste the access key here.</p>
+    <form id="login-form"><input id="key" type="password" autocomplete="off" aria-label="Access key"><button class="primary">Connect</button></form>
+  </section>
 
-    <!-- View Switcher Tabs (Phase 5.3) -->
-    <div style="display: flex; gap: 8px; margin-bottom: 16px;">
-      <button id="tab-btn-local" class="btn btn-accent" style="flex: 1; padding: 10px; font-size: 0.9rem;" onclick="switchTab('local')">
-         This Machine
-      </button>
-      <button id="tab-btn-fleet" class="btn btn-outline" style="flex: 1; padding: 10px; font-size: 0.9rem;" onclick="switchTab('fleet')">
-         Multi-Machine Fleet (<span id="fleet-count">0</span>)
-      </button>
+  <section class="card notice" id="media" hidden>
+    <h2 id="media-text"></h2>
+    <div class="choices">
+      <button class="primary" data-do="/api/media_prompt?action=keep">Keep awake</button>
+      <button data-do="/api/media_prompt?action=sleep">Sleep now</button>
+      <button data-do="/api/media_prompt?action=hide">Hide</button>
     </div>
+  </section>
 
-    <!-- Local Machine View -->
-    <div id="view-local">
-      <!-- Unauthorized Alert Modal / Banner -->
-      <div id="auth-banner" class="card" style="display:none; background: rgba(239, 68, 68, 0.15); border: 1px solid #ef4444; padding: 18px; margin-bottom: 16px;">
-      <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px;">
-        <span style="font-size: 1.4rem;"></span>
-        <strong style="color: #f87171; font-size: 1.05rem;">Authentication Required</strong>
-      </div>
-      <p style="font-size: 0.9rem; color: #cbd5e1; margin-bottom: 12px; line-height: 1.4;">
-        This Agent Power Guard instance is protected by a 256-bit API token. Please open the dashboard link from the <strong>Web & Mobile Remote</strong> tab in the app, or paste your API token below:
-      </p>
-      <div style="display: flex; gap: 8px;">
-        <input type="password" id="token-input" placeholder="Paste 64-char hex token" style="flex: 1; background: #0f141c; border: 1px solid #334155; color: #fff; padding: 8px 12px; border-radius: 8px; font-family: monospace; font-size: 0.85rem;" />
-        <button class="btn btn-accent" style="padding: 8px 16px; font-size: 0.9rem;" onclick="saveManualToken()">Connect</button>
-      </div>
+  <section class="card">
+    <div class="big" id="headline">…</div>
+    <p class="soft" id="about"></p>
+    <div class="bar" id="bar" hidden><i></i></div>
+    <div id="reasons" style="margin-top:10px"></div>
+    <div class="choices" style="margin-top:12px">
+      <button data-do="/api/postpone?mins=15">Stay awake 15 min</button>
+      <button class="danger" id="sleep">Sleep now</button>
     </div>
-
-    <!-- Main Status Card -->
-    <div class="card hero">
-      <div style="display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
-        <span id="status-badge" class="status-pill status-passing">EVALUATING</span>
-        <span id="intent-badge" class="status-pill status-paused" style="background: rgba(56, 189, 248, 0.14); color: #7dd3fc;">Intent: Detecting...</span>
-      </div>
-      <div class="countdown-ring" id="countdown">--:--</div>
-      <div class="blocker-msg" id="blocker-banner">Connecting to local agent watchdog...</div>
-      <div id="mode-status-note" style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 12px;">Active: watchdog manages display-off and sleep.</div>
-
-      <!-- 3 Operational Modes -->
-      <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px;">
-        <button id="opmode-smart_guard" class="btn btn-accent" style="padding: 8px 6px; font-size: 0.8rem;" onclick="setOperationalMode('smart_guard')"> Smart Guard</button>
-        <button id="opmode-guard_off" class="btn btn-outline" style="padding: 8px 6px; font-size: 0.8rem;" onclick="setOperationalMode('guard_off')">⏸ Guard Off</button>
-        <button id="opmode-best_performance" class="btn btn-outline" style="padding: 8px 6px; font-size: 0.8rem;" onclick="setOperationalMode('best_performance')"> Best Perf</button>
-      </div>
-      
-      <div class="actions-grid">
-        <button class="btn btn-danger" onclick="apiAction('/api/sleep')">
-           Sleep Now
-        </button>
-        <button class="btn btn-warning" onclick="apiAction('/api/postpone?mins=15')">
-           Postpone 15m
-        </button>
-        <button class="btn btn-primary" onclick="toggleGuard()">
-          <span id="guard-btn-text">⏸️ Toggle Guard</span>
-        </button>
-        <button class="btn btn-outline" onclick="promptLease()">
-           Agent Lease
-        </button>
-      </div>
-    </div>
-
-    <!-- Passive Media Prompt Card -->
-    <div class="card" id="media-prompt-card" style="display: none; background: rgba(59, 130, 246, 0.15); border-color: #3b82f6;">
-      <div style="font-weight: 700; color: #93c5fd; margin-bottom: 4px;" id="media-prompt-heading"> Idle Media Playback Detected</div>
-      <div id="media-prompt-sub" style="font-size: 0.84rem; color: #cbd5e1; margin-bottom: 10px;">Keep PC awake for this playback session?</div>
-      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-        <button class="btn btn-accent" style="padding: 6px 12px; font-size: 0.82rem;" onclick="apiAction('/api/media_prompt?action=keep')">[OK] Keep Awake</button>
-        <button class="btn btn-danger" style="padding: 6px 12px; font-size: 0.82rem;" onclick="apiAction('/api/media_prompt?action=sleep')"> Sleep Now</button>
-        <button class="btn btn-outline" style="padding: 6px 12px; font-size: 0.82rem;" onclick="apiAction('/api/media_prompt?action=hide')"> Hide</button>
-      </div>
-    </div>
-
-    <!-- Active Agent Lease Banner (if any) -->
-    <div class="card" id="lease-card" style="display: none; background: rgba(59, 130, 246, 0.12); border-color: rgba(59, 130, 246, 0.4);">
-      <div style="display: flex; justify-content: space-between; align-items: center;">
-        <div>
-          <div style="font-weight: 700; color: #93c5fd; font-size: 0.95rem;"> Active Agent Lease</div>
-          <div id="lease-detail" style="font-size: 0.85rem; color: #bfdbfe; margin-top: 4px;">Reason: Compiling (14m remaining)</div>
-        </div>
-        <button class="btn btn-outline" style="padding: 6px 12px; font-size: 0.85rem;" onclick="apiAction('/api/release')">Release</button>
-      </div>
-    </div>
-
-    <!-- Structured Blocker Transparency Card -->
-    <div class="card" id="structured-blockers-card" style="display: none;">
-      <div class="section-title">
-        <span> Active Blockers (Who / Value / Since)</span>
-      </div>
-      <div id="structured-blockers-list"></div>
-    </div>
-
-    <!-- Live Conditions -->
-    <div class="card">
-      <div class="section-title">
-        <span>Live Watchdog Conditions</span>
-        <span id="conditions-count" style="font-size: 0.8rem; color: var(--text-muted); font-weight: normal;">11 checks</span>
-      </div>
-      <div class="grid-2">
-        <div>
-          <div class="metric-row">
-            <span class="metric-name">1. Human Idle</span>
-            <span class="metric-val" id="cond-idle">0s</span>
-          </div>
-          <div class="metric-row">
-            <span class="metric-name">2. Watched Agent CPU</span>
-            <span class="metric-val" id="cond-agent-cpu">0.0%</span>
-          </div>
-          <div class="metric-row">
-            <span class="metric-name">3. Active Downloads</span>
-            <span class="metric-val" id="cond-down">0 KB/s</span>
-          </div>
-          <div class="metric-row">
-            <span class="metric-name">4. Whole-PC CPU</span>
-            <span class="metric-val" id="cond-pc-cpu">0.0%</span>
-          </div>
-          <div class="metric-row">
-            <span class="metric-name">5. Whole-PC Disk</span>
-            <span class="metric-val" id="cond-pc-disk">0 KB/s</span>
-          </div>
-          <div class="metric-row">
-            <span class="metric-name">6. Whole-PC Network</span>
-            <span class="metric-val" id="cond-pc-net">0 KB/s</span>
-          </div>
-        </div>
-        <div>
-          <div class="metric-row">
-            <span class="metric-name">7. Spike Debounce</span>
-            <span class="metric-val" id="cond-spike">0s / 15s</span>
-          </div>
-          <div class="metric-row">
-            <span class="metric-name">8. Monitor Standby</span>
-            <span class="metric-val" id="cond-monitor">Sync</span>
-          </div>
-          <div class="metric-row">
-            <span class="metric-name">9. Power Requests</span>
-            <span class="metric-val" id="cond-power-req">None</span>
-          </div>
-          <div class="metric-row">
-            <span class="metric-name">10. Watched GPU (AI)</span>
-            <span class="metric-val" id="cond-gpu">0.0%</span>
-          </div>
-          <div class="metric-row">
-            <span class="metric-name">11. Mic & Cam (Calls)</span>
-            <span class="metric-val" id="cond-mic-cam">None</span>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Live Rolling Sparklines (Phase 4.3) -->
-    <div class="card">
-      <div class="section-title">
-        <span> Live System Trends (120s Rolling)</span>
-      </div>
-      <div class="sparkline-grid">
-        <div class="sparkline-item">
-          <div class="sparkline-meta">
-            <span class="sparkline-label">Agent CPU</span>
-            <span class="sparkline-val" id="spark-val-agent">0.0%</span>
-          </div>
-          <svg id="spark-agent" class="sparkline-svg" viewBox="0 0 120 32" preserveAspectRatio="none"></svg>
-        </div>
-        <div class="sparkline-item">
-          <div class="sparkline-meta">
-            <span class="sparkline-label">GPU Utilization</span>
-            <span class="sparkline-val" id="spark-val-gpu">0.0%</span>
-          </div>
-          <svg id="spark-gpu" class="sparkline-svg" viewBox="0 0 120 32" preserveAspectRatio="none"></svg>
-        </div>
-        <div class="sparkline-item">
-          <div class="sparkline-meta">
-            <span class="sparkline-label">Whole-PC CPU</span>
-            <span class="sparkline-val" id="spark-val-cpu">0.0%</span>
-          </div>
-          <svg id="spark-cpu" class="sparkline-svg" viewBox="0 0 120 32" preserveAspectRatio="none"></svg>
-        </div>
-        <div class="sparkline-item">
-          <div class="sparkline-meta">
-            <span class="sparkline-label">Total Network</span>
-            <span class="sparkline-val" id="spark-val-net">0 KB/s</span>
-          </div>
-          <svg id="spark-net" class="sparkline-svg" viewBox="0 0 120 32" preserveAspectRatio="none"></svg>
-        </div>
-      </div>
-    </div>
-
-    <!-- Active & Top Processes with 1-Tap Ignore (Phase 4.4) -->
-    <div class="card">
-      <div class="section-title">
-        <span> Active Processes</span>
-        <span style="font-size: 0.8rem; font-weight: normal; color: var(--text-muted);">1-Tap to Ignore False Blocks</span>
-      </div>
-      <div id="top-processes-list">
-        <div style="color: var(--text-muted); font-size: 0.85rem; text-align: center; padding: 10px;">Sampling running processes...</div>
-      </div>
-    </div>
-
-    <!-- Energy & Cost Savings -->
-    <div class="card">
-      <div class="section-title">
-        <span> Energy & Cost Savings</span>
-        <button class="btn btn-outline" style="padding: 4px 10px; font-size: 0.8rem;" onclick="clearEnergy()">Clear Data</button>
-      </div>
-      <div class="energy-stats">
-        <div class="stat-box">
-          <div class="stat-num" id="stat-money">$0.00</div>
-          <div class="stat-lbl">Money Saved</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-num" id="stat-kwh">0.0</div>
-          <div class="stat-lbl">kWh Saved</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-num" id="stat-hours">0h</div>
-          <div class="stat-lbl">Standby Hours</div>
-        </div>
-        <div class="stat-box">
-          <div class="stat-num" id="stat-co2">0 kg</div>
-          <div class="stat-lbl">CO₂ Avoided</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Wake-On-LAN (WoL) Remote Turn-On Card -->
-    <div class="card">
-      <div class="section-title">
-        <span> Remote Turn-On (Wake-on-LAN)</span>
-      </div>
-      <p style="font-size: 0.85rem; color: var(--text-muted); line-height: 1.4;">
-        When this PC goes to sleep, its CPU is suspended. To turn it back on from your phone over Wi-Fi, send a standard <strong>Wake-on-LAN Magic Packet</strong> using any free phone app (e.g. <em>Wake On Lan</em> on iOS/Android).
-      </p>
-      <div class="wol-box">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-          <span style="font-size: 0.85rem; color: var(--text-muted);">PC LAN IP Address:</span>
-          <span class="code-pill" id="pc-ip">Loading...</span>
-        </div>
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-          <span style="font-size: 0.85rem; color: var(--text-muted);">PC MAC Address:</span>
-          <span class="code-pill" id="pc-mac">Loading...</span>
-        </div>
-      </div>
-    </div>
-  </div> <!-- /view-local -->
-
-  <!-- Multi-Machine Fleet View (Phase 5.3) -->
-  <div id="view-fleet" style="display: none;">
-    <div class="card" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
-      <div>
-        <div style="font-weight: 700; font-size: 1.1rem; color: #fff;"> Multi-Machine Fleet</div>
-        <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 2px;">Monitor and control your workstations, servers & laptops</div>
-      </div>
-      <button class="btn btn-accent" style="padding: 8px 14px; font-size: 0.85rem;" onclick="toggleAddPeerModal(true)">
-        + Add PC
-      </button>
-    </div>
-
-    <!-- Add Peer Modal / Form Card -->
-    <div id="add-peer-card" class="card" style="display: none; border-color: var(--primary); margin-bottom: 14px;">
-      <div class="section-title">
-        <span>Add Remote Machine</span>
-        <button class="btn btn-outline" style="padding: 2px 8px; font-size: 0.8rem;" onclick="toggleAddPeerModal(false)">x Close</button>
-      </div>
-      <div style="display: flex; flex-direction: column; gap: 10px; margin-top: 10px;">
-        <div>
-          <label style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Machine Name</label>
-          <input type="text" id="peer-name" placeholder="e.g. Home Server, Office Desktop" style="width: 100%; background: #0f141c; border: 1px solid #334155; color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 0.9rem;" />
-        </div>
-        <div>
-          <label style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Remote URL (with port)</label>
-          <input type="text" id="peer-url" placeholder="http://192.168.1.100:49281 or https://machine.tailnet.ts.net" style="width: 100%; background: #0f141c; border: 1px solid #334155; color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 0.9rem; font-family: monospace;" />
-        </div>
-        <div>
-          <label style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 4px;">API Token</label>
-          <input type="password" id="peer-token" placeholder="64-character auth token" style="width: 100%; background: #0f141c; border: 1px solid #334155; color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 0.9rem; font-family: monospace;" />
-        </div>
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
-          <div>
-            <label style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 4px;">Permission Mode</label>
-            <select id="peer-perm" style="width: 100%; background: #0f141c; border: 1px solid #334155; color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 0.9rem;">
-              <option value="control">Full Control (Sleep, Postpone, Leases)</option>
-              <option value="view">View-Only (Status Observation)</option>
-            </select>
-          </div>
-          <div>
-            <label style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-bottom: 4px;">MAC Address (Optional, for WoL)</label>
-            <input type="text" id="peer-mac" placeholder="00:11:22:33:44:55" style="width: 100%; background: #0f141c; border: 1px solid #334155; color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 0.9rem; font-family: monospace;" />
-          </div>
-        </div>
-        <div style="display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px;">
-          <button class="btn btn-outline" onclick="toggleAddPeerModal(false)">Cancel</button>
-          <button class="btn btn-accent" onclick="savePeerMachine()">Add to Fleet</button>
-        </div>
-      </div>
-    </div>
-
-    <div id="fleet-list">
-      <div style="text-align: center; color: var(--text-muted); padding: 30px;" class="card">
-        No remote machines configured yet. Click <strong>+ Add PC</strong> to monitor and control other machines running Agent Power Guard.
-      </div>
-    </div>
-  </div> <!-- /view-fleet -->
-
-  <!-- Info Guide Modal -->
-  <div id="guide-modal" class="card" style="display:none; position: fixed; inset: 20px; max-width: 680px; margin: auto; z-index: 200; overflow-y: auto; max-height: 85vh; border-color: #38bdf8; box-shadow: 0 20px 60px rgba(0,0,0,0.65);">
-    <div class="section-title">
-      <span>ℹ Agent Power Guard — Guide</span>
-      <button class="btn btn-outline" style="padding: 4px 10px; font-size: 0.8rem;" onclick="closeGuideModal()">Close</button>
-    </div>
-    <div id="guide-sections" style="font-size: 0.88rem; line-height: 1.5; color: #cbd5e1;">Loading guide...</div>
-  </div>
-  </div>
-
-  <div id="toast" class="toast">Command delivered</div>
-
-  <script>
-    let lastState = null;
-
-    // -------------------------------------------------------------------------
-    // API Authentication Token Management
-    // -------------------------------------------------------------------------
-    let authToken = localStorage.getItem('apg_token') || '';
-
-    // Extract token from URL fragment (e.g. #t=0123456789abcdef... or #token=...)
-    if (window.location.hash) {
-      const match = window.location.hash.match(/[#&](?:t|token)=([a-fA-F0-9]+)/);
-      if (match && match[1]) {
-        authToken = match[1];
-        localStorage.setItem('apg_token', authToken);
-        history.replaceState(null, '', window.location.pathname + window.location.search);
-      }
-    }
-
-    function getAuthHeaders() {
-      const headers = { 'Accept': 'application/json' };
-      if (authToken) {
-        headers['Authorization'] = `Bearer ${authToken}`;
-      }
-      return headers;
-    }
-
-    function saveManualToken() {
-      const input = document.getElementById('token-input');
-      const val = (input.value || '').trim();
-      if (val.length >= 16) {
-        authToken = val;
-        localStorage.setItem('apg_token', val);
-        document.getElementById('auth-banner').style.display = 'none';
-        showToast('Token saved! Reconnecting...');
-        fetchStatus();
-      } else {
-        alert('Please enter a valid API token.');
-      }
-    }
-
-    function showToast(msg) {
-      const t = document.getElementById('toast');
-      t.innerText = msg;
-      t.classList.add('show');
-      setTimeout(() => t.classList.remove('show'), 2500);
-    }
-
-    async function apiAction(endpoint) {
-      try {
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          headers: getAuthHeaders()
-        });
-        if (res.status === 401) {
-          document.getElementById('auth-banner').style.display = 'block';
-          showToast(' Unauthorized: Invalid or missing token');
-          return;
-        }
-        if (res.status === 429) {
-          showToast('[!]️ Rate limit exceeded. Try again in 1 minute.');
-          return;
-        }
-        const data = await res.json();
-        showToast(data.message || 'Action executed');
-        fetchStatus();
-      } catch (err) {
-        showToast('Error: ' + err.message);
-      }
-    }
-
-    function toggleGuard() {
-      apiAction('/api/toggle_guard');
-    }
-
-    function setOperationalMode(mode) {
-      apiAction('/api/operational_mode?mode=' + encodeURIComponent(mode));
-    }
-
-    async function ignoreTarget(kind, target) {
-      await apiAction('/api/ignore/add?kind=' + encodeURIComponent(kind || 'process') + '&process=' + encodeURIComponent(target));
-    }
-
-    async function openGuideModal() {
-      const modal = document.getElementById('guide-modal');
-      const body = document.getElementById('guide-sections');
-      modal.style.display = 'block';
-      try {
-        const res = await fetch('/api/guide', { headers: getAuthHeaders() });
-        if (res.ok) {
-          const data = await res.json();
-          let html = '';
-          for (const sec of (data.sections || [])) {
-            html += `<div style="margin-bottom: 14px;"><div style="font-weight: 700; color: #f8fafc; margin-bottom: 4px;">${escapeHtml(sec.title)}</div><div style="color: #94a3b8;">${escapeHtml(sec.body)}</div></div>`;
-          }
-          body.innerHTML = html || 'Guide loaded.';
-        } else {
-          body.innerText = 'Unable to load guide (check auth token).';
-        }
-      } catch (e) {
-        body.innerText = 'Error loading guide: ' + e.message;
-      }
-    }
-
-    function closeGuideModal() {
-      document.getElementById('guide-modal').style.display = 'none';
-    }
-
-    function escapeHtml(str) {
-      if (!str) return '';
-      return String(str)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
-    }
-
-    function promptLease() {
-      const mins = prompt('Enter lease duration in minutes (e.g. 15, 30, 60):', '30');
-      if (mins) {
-        const reason = prompt('Reason for lease (e.g. AI Training, Compiling, Download):', 'Remote Task') || 'Remote Lease';
-        apiAction(`/api/lease?mins=${encodeURIComponent(mins)}&reason=${encodeURIComponent(reason)}`);
-      }
-    }
-
-    function clearEnergy() {
-      if (confirm('Clear all recorded energy savings history?')) {
-        apiAction('/api/energy/clear');
-      }
-    }
-
-    function renderSparkline(svgId, points, color, minMax) {
-      const svg = document.getElementById(svgId);
-      if (!svg || !points || points.length < 2) return;
-      const w = 120;
-      const h = 32;
-      const max = Math.max(...points, minMax || 1.0);
-      const step = w / (points.length - 1);
-      const coords = points.map((p, i) => {
-        const x = i * step;
-        const y = h - (Math.min(Math.max(p, 0), max) / max) * (h - 6) - 3;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      });
-      svg.innerHTML = `<polyline fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="${coords.join(' ')}" />`;
-    }
-
-    async function ignoreProcess(procName) {
-      if (confirm(`Add '${procName}' to ignore list so it will never prevent sleep?`)) {
-        await apiAction('/api/ignore/add?process=' + encodeURIComponent(procName));
-      }
-    }
-
-    async function fetchStatus() {
-      try {
-        const res = await fetch('/api/status', {
-          headers: getAuthHeaders()
-        });
-
-        if (res.status === 401) {
-          document.getElementById('auth-banner').style.display = 'block';
-          const badge = document.getElementById('status-badge');
-          badge.className = 'status-pill status-blocked';
-          badge.innerText = 'UNAUTHORIZED';
-          document.getElementById('countdown').innerText = ' LOCKED';
-          document.getElementById('blocker-banner').innerText = 'Access restricted: Please provide the API token to view live status.';
-          return;
-        }
-
-        if (!res.ok) return;
-
-        // If authenticated successfully, ensure banner is hidden
-        document.getElementById('auth-banner').style.display = 'none';
-
-        const s = await res.json();
-        lastState = s;
-
-        // Countdown & Status Banner
-        const badge = document.getElementById('status-badge');
-        const intentBadge = document.getElementById('intent-badge');
-        const modeNote = document.getElementById('mode-status-note');
-        const count = document.getElementById('countdown');
-        const banner = document.getElementById('blocker-banner');
-
-        const opMode = s.operational_mode || (s.guard_enabled ? 'smart_guard' : 'guard_off');
-        ['smart_guard', 'guard_off', 'best_performance'].forEach(m => {
-          const b = document.getElementById('opmode-' + m);
-          if (b) b.className = (m === opMode) ? 'btn btn-accent' : 'btn btn-outline';
-        });
-        if (modeNote && s.operational_mode_note) {
-          modeNote.innerText = s.operational_mode_note;
-        }
-        if (intentBadge && s.intent_label) {
-          intentBadge.innerText = `Intent: ${s.intent_label}`;
-        }
-
-        if (opMode === 'guard_off') {
-          badge.className = 'status-pill status-paused';
-          badge.innerText = 'GUARD OFF';
-          count.innerText = 'OS PLAN';
-          banner.innerText = 'Guard Off: OS normal power plan applies.';
-          document.getElementById('guard-btn-text').innerText = '▶️ Enable Smart Guard';
-        } else if (opMode === 'best_performance') {
-          badge.className = 'status-pill status-paused';
-          badge.innerText = 'BEST PERFORMANCE';
-          count.innerText = 'LOCKED';
-          banner.innerText = 'Best Performance: Display and PC locked awake.';
-          document.getElementById('guard-btn-text').innerText = '️ Smart Guard';
-        } else if (s.all_conditions_pass) {
-          badge.className = 'status-pill status-passing';
-          badge.innerText = 'ARMED (SLEEPING SOON)';
-          const mins = Math.floor(s.countdown_secs / 60);
-          const secs = s.countdown_secs % 60;
-          count.innerText = `${mins}:${secs.toString().padStart(2, '0')}`;
-          banner.innerText = `All conditions idle. Sleep triggers in ${s.countdown_secs}s`;
-          document.getElementById('guard-btn-text').innerText = '⏸️ Pause Guard';
-        } else {
-          badge.className = 'status-pill status-blocked';
-          badge.innerText = 'BLOCKED (WATCHING)';
-          const maxM = Math.floor(s.countdown_max / 60);
-          const maxS = s.countdown_max % 60;
-          count.innerText = `${maxM}:${maxS.toString().padStart(2, '0')}`;
-          banner.innerText = s.blocker_banner_text || 'Waiting for active tasks to finish...';
-          document.getElementById('guard-btn-text').innerText = '⏸️ Pause Guard';
-        }
-
-        // Passive Media Prompt Card
-        const mediaCard = document.getElementById('media-prompt-card');
-        if (mediaCard && s.media && s.media.prompt_active) {
-          mediaCard.style.display = 'block';
-          document.getElementById('media-prompt-heading').innerText = ` Idle playback detected in ${s.media.app || 'Media Player'}`;
-          document.getElementById('media-prompt-sub').innerText = s.media.title ? `Playing "${s.media.title}" — keep PC awake for this session?` : 'Keep PC awake for this playback session?';
-        } else if (mediaCard) {
-          mediaCard.style.display = 'none';
-        }
-
-        // Structured Blockers Transparency Card
-        const blkCard = document.getElementById('structured-blockers-card');
-        const blkList = document.getElementById('structured-blockers-list');
-        if (blkCard && blkList && s.structured_blockers && s.structured_blockers.length > 0) {
-          blkCard.style.display = 'block';
-          let bhtml = '';
-          for (const b of s.structured_blockers) {
-            const ignoreBtn = b.ignore_target
-              ? `<button class="btn-sm" onclick="ignoreTarget(decodeURIComponent('${encodeURIComponent(b.ignore_kind || 'process')}'), decodeURIComponent('${encodeURIComponent(b.ignore_target)}'))">+ Ignore</button>`
-              : '';
-            bhtml += `
-              <div class="proc-row">
-                <div class="proc-info">
-                  <span style="font-weight:700; color:#fbbf24;">#${Number(b.condition)} ${escapeHtml(b.name)}</span>
-                  <span style="color:#e2e8f0; margin-left:6px;">${escapeHtml(b.who)}</span>
-                  <span style="color:var(--text-muted); margin-left:6px; font-size:0.78rem;">(${escapeHtml(b.value)} • ${Number(b.since_secs)}s)</span>
-                </div>
-                <div class="proc-stats">${ignoreBtn}</div>
-              </div>`;
-          }
-          blkList.innerHTML = bhtml;
-        } else if (blkCard) {
-          blkCard.style.display = 'none';
-        }
-
-        // Active Lease Card
-        const leaseCard = document.getElementById('lease-card');
-        if (s.agent_lease_active) {
-          leaseCard.style.display = 'block';
-          document.getElementById('lease-detail').innerText = `Reason: "${s.agent_lease_reason}" (${s.agent_lease_remaining_secs}s remaining)`;
-        } else {
-          leaseCard.style.display = 'none';
-        }
-
-        // Condition rows
-        document.getElementById('cond-idle').innerText = `${s.live_idle_secs}s (${s.cond1_pass ? 'PASS' : 'BUSY'})`;
-        document.getElementById('cond-idle').className = 'metric-val ' + (s.cond1_pass ? 'tag-pass' : 'tag-block');
-
-        document.getElementById('cond-agent-cpu').innerText = `${s.live_agent_cpu.toFixed(1)}% (${s.live_agent_proc})`;
-        document.getElementById('cond-agent-cpu').className = 'metric-val ' + (s.cond2_pass ? 'tag-pass' : 'tag-block');
-
-        document.getElementById('cond-down').innerText = `${s.live_download.toFixed(0)} KB/s`;
-        document.getElementById('cond-down').className = 'metric-val ' + (s.cond3_pass ? 'tag-pass' : 'tag-block');
-
-        document.getElementById('cond-pc-cpu').innerText = `${s.live_pc_cpu.toFixed(1)}%`;
-        document.getElementById('cond-pc-cpu').className = 'metric-val ' + (s.cond4_pass ? 'tag-pass' : 'tag-block');
-
-        const diskWho = s.top_disk_proc && s.top_disk_proc !== 'None' ? ` (${s.top_disk_proc})` : '';
-        document.getElementById('cond-pc-disk').innerText = `${s.live_pc_disk.toFixed(0)} KB/s${diskWho}`;
-        document.getElementById('cond-pc-disk').className = 'metric-val ' + (s.cond5_pass ? 'tag-pass' : 'tag-block');
-
-        document.getElementById('cond-pc-net').innerText = `${s.live_pc_net.toFixed(0)} KB/s`;
-        document.getElementById('cond-pc-net').className = 'metric-val ' + (s.cond6_pass ? 'tag-pass' : 'tag-block');
-
-        document.getElementById('cond-spike').innerText = s.cond7_text || `${s.spike_counter}s / ${s.spike_limit}s`;
-        document.getElementById('cond-spike').className = 'metric-val ' + (s.cond7_pass ? 'tag-pass' : 'tag-block');
-
-        const monitorEl = document.getElementById('cond-monitor');
-        if (monitorEl) {
-          monitorEl.innerText = s.defer_display_off_for_monitor_audio ? 'Monitor Audio Hold' : (s.cond8_pass ? 'Active' : 'Standby');
-          monitorEl.className = 'metric-val ' + (s.cond8_pass ? 'tag-pass' : 'tag-block');
-        }
-
-        const prEl = document.getElementById('cond-power-req');
-        if (s.power_requests && s.power_requests.unavailable) {
-          prEl.innerText = 'Probe Unavailable';
-          prEl.className = 'metric-val tag-block';
-        } else if (s.power_requests && s.power_requests.suppressed_browser) {
-          prEl.innerText = `Ignored stale (${s.power_requests.suppressed_browser})`;
-          prEl.className = 'metric-val tag-pass';
-        } else {
-          prEl.innerText = (s.cond9_detail) ? s.cond9_detail : (s.power_request_active ? 'Active' : 'None');
-          prEl.className = 'metric-val ' + (s.cond9_pass ? 'tag-pass' : 'tag-block');
-        }
-
-        const gpuEl = document.getElementById('cond-gpu');
-        if (s.gpu && s.gpu.unavailable) {
-          gpuEl.innerText = 'Probe Unavailable';
-          gpuEl.className = 'metric-val tag-pass';
-        } else {
-          const pwr = (s.gpu && s.gpu.power_mw) ? ` • ${(s.gpu.power_mw / 1000).toFixed(0)}W` : '';
-          gpuEl.innerText = `${s.live_gpu.toFixed(1)}%${pwr}`;
-          gpuEl.className = 'metric-val ' + (s.cond10_pass ? 'tag-pass' : 'tag-block');
-        }
-
-        const sig = (s.mic_cam && s.mic_cam.signal_state) ? ` [${s.mic_cam.signal_state}]` : '';
-        document.getElementById('cond-mic-cam').innerText = s.cond11_detail || (s.live_mic_cam_active ? `${s.live_mic_cam_app}${sig}` : 'Idle');
-        document.getElementById('cond-mic-cam').className = 'metric-val ' + (s.cond11_pass ? 'tag-pass' : 'tag-block');
-
-        // Live Sparklines (Phase 4.3)
-        if (s.history) {
-          renderSparkline('spark-agent', s.history.agent_cpu || [], '#38bdf8', 10.0);
-          renderSparkline('spark-gpu', s.history.gpu || [], '#34d399', 20.0);
-          renderSparkline('spark-cpu', s.history.pc_cpu || [], '#a78bfa', 50.0);
-          renderSparkline('spark-net', s.history.pc_net || [], '#fbbf24', 500.0);
-          document.getElementById('spark-val-agent').innerText = `${s.live_agent_cpu.toFixed(1)}%`;
-          document.getElementById('spark-val-gpu').innerText = `${s.live_gpu.toFixed(1)}%`;
-          document.getElementById('spark-val-cpu').innerText = `${s.live_pc_cpu.toFixed(1)}%`;
-          document.getElementById('spark-val-net').innerText = `${s.live_pc_net.toFixed(0)} KB/s`;
-        }
-
-        // Active & Top Processes (Phase 4.4)
-        const procContainer = document.getElementById('top-processes-list');
-        if (s.top_processes && s.top_processes.length > 0) {
-          let html = '';
-          for (const p of s.top_processes) {
-            const safeName = escapeHtml(p.name);
-            const encodedName = encodeURIComponent(p.name);
-            const badge = p.is_agent ? '<span class="badge-agent">AGENT</span>' : (p.is_ignored ? '<span class="badge-ignored">IGNORED</span>' : '');
-            const actionBtn = p.is_ignored ? '<span style="color:var(--text-muted);font-size:0.75rem;">Ignored</span>' : `<button class="btn-sm" onclick="ignoreProcess(decodeURIComponent('${encodedName}'))">+ Ignore</button>`;
-            html += `
-              <div class="proc-row">
-                <div class="proc-info">
-                  <span class="proc-name" title="${safeName}">${safeName}</span>
-                  ${badge}
-                </div>
-                <div style="display:flex; align-items:center; gap:10px;">
-                  <span style="font-weight:700; font-size:0.85rem; font-variant-numeric:tabular-nums;">${p.cpu_pct.toFixed(1)}%</span>
-                  ${actionBtn}
-                </div>
-              </div>
-            `;
-          }
-          procContainer.innerHTML = html;
-        } else {
-          procContainer.innerHTML = '<div style="color: var(--text-muted); font-size: 0.85rem; text-align: center; padding: 10px;">No high-CPU processes active.</div>';
-        }
-
-        // Energy Stats
-        if (s.energy) {
-          const sym = s.currency_symbol || '$';
-          document.getElementById('stat-money').innerText = `${sym}${s.energy.cost_saved.toFixed(2)}`;
-          document.getElementById('stat-kwh').innerText = `${s.energy.kwh_saved.toFixed(1)}`;
-          document.getElementById('stat-hours').innerText = `${(s.energy.duration_secs / 3600).toFixed(1)}h`;
-          const co2 = (s.energy.co2_saved !== undefined) ? s.energy.co2_saved : (s.energy.kwh_saved * (s.co2_factor || 0.38));
-          document.getElementById('stat-co2').innerText = `${co2.toFixed(1)} kg`;
-        }
-
-        // WoL Info
-        if (s.local_ip) document.getElementById('pc-ip').innerText = s.local_ip;
-        if (s.mac_address) document.getElementById('pc-mac').innerText = s.mac_address;
-
-      } catch (err) {
-        console.error('Fetch error:', err);
-      }
-    }
-
-    // -------------------------------------------------------------------------
-    // Phase 5.3: Multi-Machine Dashboard Fleet Management
-    // -------------------------------------------------------------------------
-    let currentTab = 'local';
-    let fleetPeers = [];
-
-    function switchTab(tab) {
-      currentTab = tab;
-      const btnLocal = document.getElementById('tab-btn-local');
-      const btnFleet = document.getElementById('tab-btn-fleet');
-      const viewLocal = document.getElementById('view-local');
-      const viewFleet = document.getElementById('view-fleet');
-
-      if (tab === 'local') {
-        btnLocal.className = 'btn btn-accent';
-        btnFleet.className = 'btn btn-outline';
-        viewLocal.style.display = 'block';
-        viewFleet.style.display = 'none';
-      } else {
-        btnLocal.className = 'btn btn-outline';
-        btnFleet.className = 'btn btn-accent';
-        viewLocal.style.display = 'none';
-        viewFleet.style.display = 'block';
-        fetchPeers();
-        pollFleet();
-      }
-    }
-
-    function toggleAddPeerModal(show) {
-      document.getElementById('add-peer-card').style.display = show ? 'block' : 'none';
-    }
-
-    async function fetchPeers() {
-      try {
-        const res = await fetch('/api/peers', { headers: getAuthHeaders() });
-        if (res.ok) {
-          const data = await res.json();
-          fleetPeers = data.peers || [];
-        } else {
-          fleetPeers = JSON.parse(localStorage.getItem('apg_fleet_peers') || '[]');
-        }
-      } catch (e) {
-        fleetPeers = JSON.parse(localStorage.getItem('apg_fleet_peers') || '[]');
-      }
-      document.getElementById('fleet-count').innerText = fleetPeers.length;
-      renderFleetCards();
-    }
-
-    async function savePeerMachine() {
-      const name = (document.getElementById('peer-name').value || '').trim();
-      const url = (document.getElementById('peer-url').value || '').trim();
-      const token = (document.getElementById('peer-token').value || '').trim();
-      const permission = document.getElementById('peer-perm').value || 'control';
-      const mac = (document.getElementById('peer-mac').value || '').trim();
-
-      if (!name || !url) {
-        alert('Please specify a machine name and valid URL.');
-        return;
-      }
-
-      try {
-        const query = `/api/peers/add?name=${encodeURIComponent(name)}&url=${encodeURIComponent(url)}&token=${encodeURIComponent(token)}&permission=${encodeURIComponent(permission)}${mac ? '&mac=' + encodeURIComponent(mac) : ''}`;
-        const res = await fetch(query, { method: 'POST', headers: getAuthHeaders() });
-        if (res.ok) {
-          const data = await res.json();
-          fleetPeers = data.peers || [];
-        }
-      } catch (e) {
-        // Fallback to local storage
-        fleetPeers.push({ id: Date.now().toString(), name, url, token, permission, mac });
-        localStorage.setItem('apg_fleet_peers', JSON.stringify(fleetPeers));
-      }
-
-      toggleAddPeerModal(false);
-      document.getElementById('peer-name').value = '';
-      document.getElementById('peer-url').value = '';
-      document.getElementById('peer-token').value = '';
-      document.getElementById('peer-mac').value = '';
-      showToast('Added machine to fleet!');
-      fetchPeers();
-      pollFleet();
-    }
-
-    async function deletePeerMachine(id) {
-      if (!confirm('Remove this machine from your fleet?')) return;
-      try {
-        await fetch(`/api/peers/remove?id=${encodeURIComponent(id)}`, { method: 'POST', headers: getAuthHeaders() });
-      } catch (e) {}
-      fleetPeers = fleetPeers.filter(p => p.id !== id);
-      localStorage.setItem('apg_fleet_peers', JSON.stringify(fleetPeers));
-      showToast('Machine removed from fleet.');
-      fetchPeers();
-    }
-
-    async function peerAction(peerUrl, peerToken, path) {
-      try {
-        const fullUrl = peerUrl.replace(/\/+$/, '') + path;
-        const res = await fetch(fullUrl, {
-          method: 'POST',
-          headers: {
-            'Accept': 'application/json',
-            'Authorization': peerToken ? `Bearer ${peerToken}` : ''
-          }
-        });
-        if (res.ok) {
-          showToast('Peer command delivered!');
-          pollFleet();
-        } else {
-          showToast(`Error (${res.status}): Action failed.`);
-        }
-      } catch (err) {
-        showToast('Peer connection error: ' + err.message);
-      }
-    }
-
-    async function wakePeer(mac, bcast) {
-      try {
-        const url = `/api/wol?mac=${encodeURIComponent(mac)}${bcast ? '&bcast=' + encodeURIComponent(bcast) : ''}`;
-        const res = await fetch(url, { method: 'POST', headers: getAuthHeaders() });
-        if (res.ok) {
-          showToast(`Magic packet sent to ${mac}!`);
-        } else {
-          showToast('Failed to send magic packet.');
-        }
-      } catch (e) {
-        showToast('Wake error: ' + e.message);
-      }
-    }
-
-    function renderFleetCards() {
-      const container = document.getElementById('fleet-list');
-      if (!fleetPeers || fleetPeers.length === 0) {
-        container.innerHTML = '<div style="text-align: center; color: var(--text-muted); padding: 30px;" class="card">No remote machines configured yet. Click <strong>+ Add PC</strong> to monitor and control other machines running Agent Power Guard.</div>';
-        return;
-      }
-
-      let html = '';
-      for (const peer of fleetPeers) {
-        const isControl = peer.permission === 'control';
-        const safeName = escapeHtml(peer.name);
-        const safeUrl = escapeHtml(peer.url);
-        const safeId = escapeHtml(peer.id);
-        const encUrl = encodeURIComponent(peer.url);
-        const encToken = encodeURIComponent(peer.token || '');
-        const encMac = encodeURIComponent(peer.mac || '');
-        html += `
-          <div class="card" id="peer-card-${safeId}" style="margin-bottom: 12px;">
-            <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
-              <div>
-                <div style="font-weight: 700; font-size: 1.05rem; color: #fff;">${safeName}</div>
-                <div style="font-size: 0.8rem; color: var(--text-muted); font-family: monospace;">${safeUrl}</div>
-              </div>
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <span class="badge-agent" style="${isControl ? 'background:rgba(16,185,129,0.15);color:#34d399;border-color:#10b981;' : 'background:rgba(148,163,184,0.15);color:#94a3b8;border-color:#64748b;'}">
-                  ${isControl ? 'CONTROL' : 'VIEW-ONLY'}
-                </span>
-                <span id="peer-badge-${safeId}" class="status-pill status-paused" style="font-size: 0.75rem; padding: 2px 8px;">
-                  POLLING...
-                </span>
-                <button class="btn-sm" onclick="deletePeerMachine(decodeURIComponent('${encodeURIComponent(peer.id)}'))" title="Remove machine" style="color:#f87171; border-color:#ef4444;">x</button>
-              </div>
-            </div>
-
-            <div id="peer-details-${safeId}" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 10px;">
-              Connecting to peer...
-            </div>
-
-            <div id="peer-actions-${safeId}" style="display: flex; gap: 8px; flex-wrap: wrap;">
-              ${isControl ? `
-                <button class="btn btn-outline" style="padding: 6px 10px; font-size: 0.8rem;" onclick="peerAction(decodeURIComponent('${encUrl}'), decodeURIComponent('${encToken}'), '/api/postpone?mins=15')"> +15m</button>
-                <button class="btn btn-danger" style="padding: 6px 10px; font-size: 0.8rem;" onclick="peerAction(decodeURIComponent('${encUrl}'), decodeURIComponent('${encToken}'), '/api/sleep')"> Sleep</button>
-                <button class="btn btn-outline" style="padding: 6px 10px; font-size: 0.8rem;" onclick="peerAction(decodeURIComponent('${encUrl}'), decodeURIComponent('${encToken}'), '/api/toggle_guard')">️ Toggle</button>
-              ` : ''}
-              ${peer.mac ? `
-                <button class="btn btn-primary" style="padding: 6px 10px; font-size: 0.8rem;" onclick="wakePeer(decodeURIComponent('${encMac}'))"> Wake-on-LAN</button>
-              ` : ''}
-            </div>
-          </div>
-        `;
-      }
-      container.innerHTML = html;
-    }
-
-    async function pollFleet() {
-      if (currentTab !== 'fleet' || !fleetPeers || fleetPeers.length === 0) return;
-
-      for (const peer of fleetPeers) {
-        try {
-          const res = await fetch(peer.url.replace(/\/+$/, '') + '/api/status', {
-            headers: {
-              'Accept': 'application/json',
-              'Authorization': peer.token ? `Bearer ${peer.token}` : ''
-            }
-          });
-
-          const badge = document.getElementById(`peer-badge-${peer.id}`);
-          const details = document.getElementById(`peer-details-${peer.id}`);
-          if (!badge || !details) continue;
-
-          if (res.ok) {
-            const s = await res.json();
-            if (!s.guard_enabled) {
-              badge.className = 'status-pill status-paused';
-              badge.innerText = 'PAUSED';
-            } else if (s.all_conditions_pass) {
-              badge.className = 'status-pill status-passing';
-              badge.innerText = `ARMED (${s.countdown_secs}s)`;
-            } else {
-              badge.className = 'status-pill status-blocked';
-              badge.innerText = 'BLOCKED';
-            }
-
-            const cpu = s.live_agent_cpu !== undefined ? `${s.live_agent_cpu.toFixed(1)}%` : '--';
-            const gpu = s.live_gpu !== undefined ? `${s.live_gpu.toFixed(1)}%` : '--';
-            const lease = s.agent_lease_active ? ` • Lease: "${escapeHtml(s.agent_lease_reason)}"` : '';
-            const banner = escapeHtml(s.blocker_banner_text || 'Active');
-            const pmode = escapeHtml(s.power_mode || s.active_mode || 'Balanced');
-            details.innerHTML = `
-              <div style="color: #cbd5e1; font-weight: 500;">${banner}${lease}</div>
-              <div style="font-size: 0.8rem; margin-top: 4px;">Agent CPU: ${cpu} | GPU: ${gpu} | Mode: <strong>${pmode}</strong></div>
-            `;
-          } else if (res.status === 401) {
-            badge.className = 'status-pill status-blocked';
-            badge.innerText = 'UNAUTHORIZED';
-            details.innerText = 'Invalid API token configured for this peer.';
-          } else {
-            badge.className = 'status-pill status-paused';
-            badge.innerText = `HTTP ${res.status}`;
-            details.innerText = 'Peer returned an unexpected error response.';
-          }
-        } catch (err) {
-          const badge = document.getElementById(`peer-badge-${peer.id}`);
-          const details = document.getElementById(`peer-details-${peer.id}`);
-          if (badge && details) {
-            badge.className = 'status-pill status-blocked';
-            badge.innerText = 'OFFLINE / ASLEEP';
-            details.innerHTML = `Machine unreachable (sleeping or offline). ${peer.mac ? 'Use <strong>Wake-on-LAN</strong> below.' : ''}`;
-          }
-        }
-      }
-    }
-
-    fetchStatus();
-    fetchPeers();
-    setInterval(fetchStatus, 1000);
-    setInterval(pollFleet, 3000);
-  </script>
+  </section>
+
+  <section class="card">
+    <h2>Mode</h2>
+    <div class="choices" id="modes"></div>
+    <h2 style="margin-top:14px">How long to wait</h2>
+    <div class="choices" id="profiles"></div>
+  </section>
+
+  <section class="card">
+    <h2>Performance, last 5 minutes</h2>
+    <div class="graphs" id="graphs"></div>
+  </section>
+
+  <section class="card">
+    <h2>Busiest programs</h2>
+    <div id="programs"></div>
+  </section>
+
+  <section class="card">
+    <h2>Saved so far</h2>
+    <div class="stats" id="stats"></div>
+  </section>
+
+  <section class="card">
+    <h2>Other PCs</h2>
+    <p class="hint">See PCs with this app side by side. A sleeping PC can be woken if you give its MAC address.</p>
+    <div id="peers"></div>
+    <details><summary class="soft" style="cursor:pointer;padding:8px 0">Add a PC</summary>
+      <form id="peer-form">
+        <input name="name" placeholder="Name" aria-label="Name" required>
+        <input name="url" placeholder="http://192.168.1.20:49281" aria-label="Address" type="url" required>
+        <input name="token" placeholder="Its access key" aria-label="Access key" type="password" autocomplete="off" required>
+        <input name="mac" placeholder="MAC address, to wake it (optional)" aria-label="MAC address">
+        <button class="primary">Add</button>
+      </form>
+    </details>
+    <p class="hint" id="self" style="margin-top:8px"></p>
+  </section>
+</main>
+<div id="toast" role="status" hidden></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...kids);
+  return node;
+};
+
+// The key arrives after the # of the link, which browsers never send to a server.
+let key = localStorage.getItem('apg_token') || '';
+const given = location.hash.match(/[#&](?:t|token)=([a-fA-F0-9]+)/);
+if (given) {
+  key = given[1];
+  localStorage.setItem('apg_token', key);
+  history.replaceState(null, '', location.pathname);
+}
+
+let toastTimer;
+function toast(text) {
+  $('toast').textContent = text;
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 3000);
+}
+
+async function call(path, method = 'GET', base = '', token = key) {
+  const answer = await fetch(base + path, { method, headers: { Authorization: 'Bearer ' + token } });
+  if (answer.status === 401) throw new Error('wrong key');
+  if (answer.status === 429) throw new Error('Too many wrong keys. Wait a minute.');
+  return answer.json();
+}
+
+async function act(path, done = 'Done') {
+  try {
+    const answer = await call(path, 'POST');
+    toast(answer.message || done);
+    refresh();
+  } catch (error) { toast(error.message); }
+}
+document.addEventListener('click', (event) => {
+  const path = event.target.dataset && event.target.dataset.do;
+  if (path) act(path);
+});
+$('sleep').onclick = () => { if (confirm('Put this PC to sleep now?')) act('/api/sleep', 'Going to sleep'); };
+$('login-form').onsubmit = (event) => {
+  event.preventDefault();
+  key = $('key').value.trim();
+  localStorage.setItem('apg_token', key);
+  refresh();
+};
+
+const time = (s) => s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min`
+  : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
+const rate = (v) => v >= 1000 ? (v / 1024).toFixed(1) + ' MB/s' : v.toFixed(0) + ' KB/s';
+const percent = (v) => v.toFixed(0) + '%';
+
+function choices(box, list, current, path) {
+  $(box).replaceChildren(...list.map(([id, name]) => el('button', {
+    textContent: name, className: id === current ? 'on' : '', ariaPressed: String(id === current),
+    onclick: () => act(path + id, name),
+  })));
+}
+
+const SVG = 'http://www.w3.org/2000/svg';
+function graph(name, values, show, top) {
+  const now = values.length ? values[values.length - 1] : 0;
+  const max = top || Math.max(1, ...values) * 1.15;
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 300 56');
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `${name}: ${show(now)}`);
+  const step = 300 / Math.max(1, values.length - 1);
+  const points = values.map((v, i) => `${(i * step).toFixed(1)},${(54 - Math.min(v / max, 1) * 50).toFixed(1)}`).join(' ');
+  for (const [tag, attributes] of [
+    ['line', { x1: 0, x2: 300, y1: 54, y2: 54, stroke: 'var(--line)' }],
+    ['polygon', { points: `0,54 ${points} 300,54`, fill: 'var(--mark)', opacity: 0.14 }],
+    ['polyline', { points, fill: 'none', stroke: 'var(--mark)', 'stroke-width': 2 }],
+  ]) {
+    const node = document.createElementNS(SVG, tag);
+    for (const [k, v] of Object.entries(attributes)) node.setAttribute(k, v);
+    node.setAttribute('vector-effect', 'non-scaling-stroke');
+    svg.append(node);
+  }
+  return el('div', { className: 'graph' },
+    el('div', { className: 'top' }, el('span', { className: 'soft', textContent: name }), el('b', { textContent: show(now) })), svg);
+}
+
+function headline(s) {
+  if (s.operational_mode === 'guard_off') return ['Off', 'The normal power settings of the PC apply.'];
+  if (s.operational_mode === 'best_performance') return ['Always on', 'The screen and the PC stay on.'];
+  if (s.human_present) return ["Someone is using the PC", `Afterwards: ${s.timing}.`];
+  if (s.all_conditions_pass) return [`Sleeping in ${time(s.countdown_secs)}`, 'Nothing is running and nobody is here.'];
+  return [s.blocker_banner_text, 'The PC stays awake until this ends.'];
+}
+
+function draw(s) {
+  const [title, about] = headline(s);
+  $('headline').textContent = title;
+  $('about').textContent = about;
+  const counting = s.operational_mode === 'smart_guard' && s.all_conditions_pass && !s.human_present;
+  $('bar').hidden = !counting;
+  $('bar').firstElementChild.style.width = 100 * s.countdown_secs / Math.max(1, s.countdown_max) + '%';
+  $('media').hidden = !s.media.prompt_active;
+  $('media-text').textContent = `${s.media.app} is still playing. Keep the PC awake?`;
+
+  const reasons = s.operational_mode === 'smart_guard' ? s.structured_blockers.filter((b) => b.condition !== 1) : [];
+  $('reasons').replaceChildren(...reasons.map((b) => {
+    const row = el('div', { className: 'row' },
+      el('span', { className: 'grow' }, b.who + ' ', el('span', { className: 'hint', textContent: `${b.name}, ${b.value}` })));
+    if (b.name === 'Agent Lease') row.append(el('button', { className: 'small', textContent: 'End', onclick: () => act('/api/release') }));
+    if (b.ignore_target) row.append(ignoreButton(b.ignore_target));
+    return row;
+  }));
+
+  choices('modes', [['smart_guard', 'Automatic'], ['best_performance', 'Always on'], ['guard_off', 'Off']], s.operational_mode, '/api/operational_mode?mode=');
+  choices('profiles', [['Balanced', 'Balanced'], ['Work', 'Work'], ['Night', 'Night'], ['Away', 'Away']],
+    s.operational_mode === 'smart_guard' ? s.power_mode : '', '/api/mode?name=');
+
+  const h = s.history;
+  $('graphs').replaceChildren(graph('Processor', h.pc_cpu, percent, 100), graph('Memory', h.mem, percent, 100),
+    graph('Graphics card', h.gpu, percent, 100), graph('Disk', h.pc_disk, rate), graph('Network', h.pc_net, rate));
+
+  const programs = new Map();
+  for (const p of s.top_processes) {
+    const known = programs.get(p.name) || { cpu: 0, ignored: p.is_ignored };
+    known.cpu += p.cpu_pct;
+    programs.set(p.name, known);
+  }
+  $('programs').replaceChildren(...[...programs].slice(0, 6).map(([name, p]) => el('div', { className: 'row' },
+    el('span', { className: 'grow', textContent: name }), el('span', { className: 'soft', textContent: p.cpu.toFixed(1) + '%' }),
+    p.ignored ? el('span', { className: 'hint', textContent: 'does not count' }) : ignoreButton(name))));
+
+  const e = s.energy;
+  $('stats').replaceChildren(...[
+    [s.currency_symbol + e.cost_saved.toFixed(2), 'Money'], [e.kwh_saved.toFixed(1) + ' kWh', 'Electricity'], [e.co2_saved.toFixed(1) + ' kg', 'CO₂'],
+  ].map(([value, name]) => el('div', {}, el('b', { textContent: value }), el('span', { className: 'hint', textContent: name }))));
+  $('self').textContent = `This PC: ${s.local_ip}, MAC ${s.mac_address}`;
+}
+
+function ignoreButton(name) {
+  return el('button', { className: 'small', textContent: 'Ignore', onclick: () => {
+    if (confirm(`${name} will never keep the PC awake again. OK?`)) act('/api/ignore/add?kind=process&process=' + encodeURIComponent(name), 'Ignored');
+  } });
+}
+
+async function refresh() {
+  try {
+    const s = await call('/api/status');
+    $('login').hidden = true;
+    $('link').textContent = 'Connected';
+    draw(s);
+  } catch (error) {
+    if (error.message === 'wrong key') { $('login').hidden = false; $('link').textContent = 'Not signed in'; }
+    else $('link').textContent = 'No answer. The PC may be asleep.';
+  }
+}
+
+let peers = [];
+async function loadPeers() {
+  try { peers = (await call('/api/peers')).peers || []; } catch { return; }
+  drawPeers();
+}
+async function drawPeers() {
+  const rows = await Promise.all(peers.map(async (p) => {
+    const base = p.url.replace(/\/+$/, '');
+    let state = 'No answer. It may be asleep.', awake = false;
+    try { state = headline(await call('/api/status', 'GET', base, p.token))[0]; awake = true; }
+    catch (error) { if (error.message === 'wrong key') state = 'Its key is wrong.'; }
+    const row = el('div', { className: 'row' }, el('span', { className: 'grow' }, p.name, el('br'), el('span', { className: 'hint', textContent: state })));
+    if (awake && p.permission === 'control') row.append(el('button', { className: 'small', textContent: 'Sleep', onclick: async () => {
+      if (!confirm(`Put ${p.name} to sleep?`)) return;
+      try { await call('/api/sleep', 'POST', base, p.token); toast('Going to sleep'); } catch (error) { toast(error.message); }
+    } }));
+    if (!awake && p.mac) row.append(el('button', { className: 'small', textContent: 'Wake', onclick: () => act('/api/wol?mac=' + encodeURIComponent(p.mac), 'Wake signal sent') }));
+    row.append(el('button', { className: 'small', textContent: 'Remove', onclick: async () => {
+      if (!confirm(`Remove ${p.name} from this list?`)) return;
+      peers = (await call('/api/peers/remove?id=' + encodeURIComponent(p.id), 'POST')).peers || [];
+      drawPeers();
+    } }));
+    return row;
+  }));
+  $('peers').replaceChildren(...rows);
+}
+$('peer-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  const query = new URLSearchParams([...new FormData(form)].filter(([, value]) => value.trim())).toString().replace(/\+/g, '%20');
+  try {
+    peers = (await call('/api/peers/add?permission=control&' + query, 'POST')).peers || [];
+    form.reset();
+    drawPeers();
+    toast('Added');
+  } catch (error) { toast(error.message); }
+};
+
+refresh();
+loadPeers();
+setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+setInterval(() => { if (!document.hidden && peers.length) drawPeers(); }, 15000);
+</script>
 </body>
 </html>

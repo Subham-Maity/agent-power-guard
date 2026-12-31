@@ -2774,8 +2774,8 @@ fn handle_http_client(
   "short_name": "PowerGuard",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0f141c",
-  "theme_color": "#0f141c",
+  "background_color": "#0f1417",
+  "theme_color": "#0f1417",
   "icons": [
     {
       "src": "/icon.png",

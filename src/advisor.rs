@@ -272,17 +272,17 @@ fn look_up(name: &str) -> String {
 /// What the program file says about itself: product, description, maker.
 fn about_file(process: &str) -> (String, String) {
     let stem = program_stem(process);
-    let mut sys = sysinfo::System::new();
-    sys.refresh_processes_specifics(
-        sysinfo::ProcessesToUpdate::All,
-        true,
-        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
-    );
-    let exe = sys
-        .processes()
-        .values()
-        .find(|p| program_stem(&p.name().to_string_lossy()) == stem)
-        .and_then(|p| p.exe().map(|e| e.to_path_buf()));
+    let exe: Option<std::path::PathBuf> = sysinfo::System::new().ok().and_then(|mut sys| {
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
+        );
+        sys.processes()
+            .values()
+            .find(|p| program_stem(&p.name().to_string_lossy()) == stem)
+            .and_then(|p| p.exe().map(|e| e.to_path_buf()))
+    });
     let facts = exe.map(|e| file_facts(&e)).unwrap_or_default();
     let product = facts
         .first()
