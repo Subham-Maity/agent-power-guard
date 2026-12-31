@@ -24,6 +24,22 @@ Every page of Agent Power Guard, from top to bottom of the sidebar. For an overv
 
 - **Performance** shows the last 5 minutes. From the dashed line on, it counts as busy. The graphics card is only shown and never keeps the PC awake.
 
+### Insights
+
+![Insights](assets/screenshots/insights.png)
+
+Below the live graphs is everything the PC did, for a **day**, **7 days**, **30 days** or a **year**. **Earlier** goes back one step.
+
+- **Worth knowing:** the most useful findings in one sentence each, with a button where you can do something about it.
+- **When the PC was on:** with you, working without you, or on for nothing.
+- **How busy it was:** processor, memory, graphics card, disk and network.
+- **Which programs used the most:** choose processor, memory, read and written, or kept the PC awake. Click a program to see all its numbers and its own chart.
+- **Your usual week:** the busy hours of each weekday.
+
+![Which programs used the most](assets/screenshots/programs.png)
+
+Point at a chart to read the exact numbers. Recording starts with version 1.5.0. Only names and numbers are written down, only on your PC, and you can switch it off or delete it at the bottom.
+
 ## Music and films
 
 ![Still there?](assets/screenshots/still-there.png)

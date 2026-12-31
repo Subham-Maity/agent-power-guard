@@ -62,6 +62,7 @@ Signals that can go wrong end by themselves:
 │   ├── pads.rs                game controllers
 │   ├── agents.rs              connecting coding tools
 │   ├── reports.rs             what agents report, and for how long it counts
+│   ├── usage.rs               what programs used, hour by hour, and the insights
 │   ├── advisor.rs             which programs could be ignored
 │   ├── display.rs             is the screen on, turning it off, the system's screen timer
 │   ├── diag.rs                self-test
@@ -115,6 +116,6 @@ bash packaging/build-macos-app.sh    # macOS: dist/AgentPowerGuard-macos-univers
 
 `ci.yml` runs the tests and a release build on Windows, Linux and macOS for every push and pull request to `main`. Started by hand, it also opens the app on every page and takes the pictures for the guides, and it plays a real sound to check that it goes down slowly and comes back with a touch.
 
-Pushing a tag such as `v1.4.1` starts `release.yml`, which builds all files, writes `SHA256SUMS.txt` and publishes the release with the text of `RELEASE_NOTES.md`.
+Pushing a tag such as `v1.5.0` starts `release.yml`, which builds all files, writes `SHA256SUMS.txt` and publishes the release with the text of `RELEASE_NOTES.md`.
 
 The version is in `Cargo.toml`, `wix/main.wxs`, `packaging/macos/Info.plist` and the manifests in `packaging/`.

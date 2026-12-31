@@ -111,6 +111,19 @@ Want to see it before you trust it? Click **Try it: 15 seconds** under **When to
 - **Ignored programs:** a live wallpaper never keeps the PC awake again. The app finds candidates in its own history.
 - **Wake up at a set time** for a nightly job, and sleep again afterwards.
 
+### Shows what your PC is really doing
+
+- **Which programs use the most:** processor, memory, files and how long each one kept the PC awake.
+- **From one day to a whole year:** charts by hour, day or month, and you can go back to earlier ones.
+- **Time on for nothing:** see when the PC ran with nobody there and nothing to do.
+- **Advice you can act on:** short sentences such as "FFmpeg kept the PC awake for 4 hours", with the button to change it next to them.
+
+<div align="center">
+<img src="assets/screenshots/insights.png" alt="Insights of a week: advice, when the PC was on and how busy it was" width="620" />
+<br/>
+<img src="assets/screenshots/programs.png" alt="Which programs used the most, with all numbers of one program" width="620" />
+</div>
+
 ### Shows what you save
 
 - **Electricity, money and CO₂** for every hour the screen was off and the PC slept, with your own price.

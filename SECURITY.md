@@ -16,6 +16,7 @@
 
 - No telemetry. The app talks to the message services you set up, to GitHub if you allow updates, and to the model you choose for suggestions.
 - Settings, history and keys are stored only on your PC. See [where data is stored](docs/INSTALLATION.md#where-data-is-stored).
+- The insights record the names of programs and how much they use, hour by hour, for about a year. No window titles, files or web pages. You can switch this off or delete it on the dashboard.
 - Of agent sessions, only the time of the last change is read, never the text. Connected tools send the name of the event, a session number and the number of their process.
 - **Connect** adds one entry to the settings file of a tool and keeps a copy of the old file. **Disconnect** takes only that entry out.
 
