@@ -85,6 +85,25 @@ jobs:
         if: matrix.task == 'Release build'
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Memory and processor use, next to the last release
+        if: matrix.task == 'Release build' && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --pattern agent-power-guard-windows-x64.exe --dir last
+          $new = "target/${{ matrix.target }}/release/agent-power-guard.exe"
+          foreach ($app in "last/agent-power-guard-windows-x64.exe", $new) {
+            $p = Start-Process $app daemon -PassThru -WindowStyle Hidden
+            Start-Sleep 12
+            $p.Refresh(); $before = $p.TotalProcessorTime.TotalSeconds
+            Start-Sleep 30
+            $p.Refresh(); $used = $p.TotalProcessorTime.TotalSeconds - $before
+            "{0}: {1:N1} MB, {2:N2}% of the processor" -f $app, ($p.WorkingSet64 / 1MB), (100 * $used / 30 / [Environment]::ProcessorCount)
+            Stop-Process $p
+            $p.WaitForExit()
+          }
+
   ui-preview:
     name: Pictures of every page
     if: github.event_name == 'workflow_dispatch'

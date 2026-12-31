@@ -48,6 +48,39 @@ for i in range(40):
         "watts_saved_avg": 147.0, "kwh_saved": kwh, "cost_saved": kwh * 0.15,
     })
 (DATA / "energy_history.json").write_text(json.dumps(energy))
+
+# What programs used: name, percent of the processor, MB, MB read and written per hour
+used = [
+    ("chrome.exe", 5, 3400, 900), ("claude.exe", 4, 700, 300), ("code.exe", 3, 1500, 250), ("ffmpeg.exe", 9, 400, 5200),
+    ("wallpaper64.exe", 3.5, 350, 60), ("spotify.exe", 0.7, 420, 90), ("discord.exe", 0.9, 600, 70), ("explorer.exe", 0.4, 180, 20),
+    ("system", 0.8, 120, 400), ("onedrive.exe", 0.3, 160, 150), ("steam.exe", 0.6, 380, 110), ("docker.exe", 1.2, 900, 500),
+]
+with open(DATA / "usage.jsonl", "w") as f:
+    for ago in range(24 * 300, 0, -1):
+        at = NOW - NOW % 3600 - ago * 3600
+        hour, day = at // 3600 % 24, at // 86400 % 7
+        if hour in (3, 4, 5, 6, 7) or random.random() < 0.12:
+            continue
+        here = random.randint(1500, 3500) if hour >= 9 and (day not in (2, 3) or hour > 15) else random.randint(0, 300)
+        work = random.randint(0, 3600 - here) if hour > 19 or hour < 3 else random.randint(0, (3600 - here) // 4)
+        idle = random.randint(0, min(500, 3600 - here - work))
+        on = here + work + idle
+        if on < 60:
+            continue
+        busy = (0.5 + here / 3600 + work / 1800) * random.uniform(0.6, 1.4) * (1.6 if hour in (21, 22) else 1)
+        programs = {
+            name.removesuffix(".exe"): [
+                cpu * busy * on * random.uniform(0.5, 1.5), mem * on * random.uniform(0.8, 1.2), data * random.uniform(0.2, 2), on,
+                work if name in ("ffmpeg.exe", "claude.exe") and random.random() < 0.6 else 0,
+            ]
+            for name, cpu, mem, data in used if random.random() < 0.8
+        }
+        f.write(json.dumps({
+            "at": at, "here": here, "work": work, "idle": idle, "dark": work * 0.8,
+            "cpu": sum(p[0] for p in programs.values()), "mem": 52 * on * random.uniform(0.8, 1.2), "gpu": 9 * busy * on,
+            "disk": random.randint(200, 9000), "net": random.randint(20, 2500), "p": programs,
+        }) + "\n")
+
 (pathlib.Path.home() / ".claude").mkdir(exist_ok=True)
 (pathlib.Path.home() / ".cursor").mkdir(exist_ok=True)
 
@@ -68,7 +101,8 @@ def shoot(job):
     shutil.copytree(DATA, folder)
     (folder / "config.json").write_text(json.dumps(config | {"web_server_port": 50000 + number}))
     env = os.environ | {"XDG_CONFIG_HOME": str(home), "DISPLAY": f":{50 + number}"}
-    screen = subprocess.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", "1120x1900x24"], stderr=subprocess.DEVNULL)
+    tall = 3400 if page == "dashboard" else 1900
+    screen = subprocess.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", f"1120x{tall}x24"], stderr=subprocess.DEVNULL)
     time.sleep(1)
     with open(OUT / f"{name}.log", "w") as log:
         app = subprocess.Popen([APP, "--page", page], stdout=log, stderr=log, env=env)
@@ -79,9 +113,23 @@ def shoot(job):
         picture = ["import", "-window", "root"]
         subprocess.run([*picture, "-crop", "1120x760+0+0", "+repage", str(OUT / f"{name}.png")], check=False, env=env)
         # Once more in a tall window, to see the whole page
-        subprocess.run(["xdotool", "search", "--name", "Power Guard", "windowsize", "1120", "1900"], check=False, env=env)
+        subprocess.run(["xdotool", "search", "--name", "Power Guard", "windowsize", "1120", str(tall)], check=False, env=env)
         time.sleep(3)
         subprocess.run([*picture, str(OUT / f"{name}-full.png")], check=False, env=env)
+        if page == "dashboard":
+            # The insights of a week, with one program opened
+            click = lambda x, y: subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "1"], check=False, env=env)
+            # A reason more or less above moves the buttons by one row
+            for y in (1275, 1311, 1347, 1383):
+                click(335, y)
+            time.sleep(3)
+            click(400, 2600)
+            time.sleep(3)
+            subprocess.run([*picture, str(OUT / f"{name}-week.png")], check=False, env=env)
+            for y in (1275, 1311, 1347, 1383):
+                click(482, y)
+            time.sleep(3)
+            subprocess.run([*picture, str(OUT / f"{name}-year.png")], check=False, env=env)
         if name == "dashboard":
             # The same page on a phone
             key = (folder / "api_token.txt").read_text().strip()
@@ -94,6 +142,8 @@ def shoot(job):
         app.kill()
         app.wait()
     screen.kill()
+    if page == "dashboard" and '"at"' not in (folder / "usage_now.json").read_text():
+        return f"{name}: nothing was recorded"
     crash = folder / "crash.log"
     if crash.exists():
         return f"{name}: {crash.read_text()}"
