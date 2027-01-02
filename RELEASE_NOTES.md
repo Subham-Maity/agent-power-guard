@@ -1,28 +1,28 @@
-The PC no longer goes dark or back to sleep right after you wake it up. You see at a glance whether it runs on battery or on the charger, and the app tells you when a setting does not fit.
+The watt calculator now copies the whole prompt, and it finds much more of your hardware.
 
-### Fixed: waking up
+### Fixed: copying
 
-- **Woken up, and asleep again at once.** When the charger was pulled out during sleep, or the system reported it wrongly, the waiting time was already over on waking up. Now it always begins again.
-- **Black screen two seconds after waking up.** The time asleep counted as "nobody touched the PC". Now it counts from the moment you woke it up.
-- **Asleep after one minute on battery.** That was the old default. It is now 3 minutes, like with the charger. If you chose your own time, it stays.
-- **Charging, but treated as on battery.** Some laptops answer "unknown" for a moment, and on Linux the battery of a wireless mouse was mixed up with the one of the PC. Now only a clear answer that lasts 10 seconds counts.
-- **Pulling the plug** always leaves you the warning time before the PC sleeps.
-- **Almost empty battery:** the PC no longer sleeps while you are using it, so you can still save your work.
+- **Only the first lines of the prompt were copied.** The built-in screen of many laptops has no name. It left an invisible character in the text, and every other program stops reading there. The prompt is now always complete.
+- **Ctrl+A, Ctrl+C and Ctrl+V** now work in every text box of the app, also to and from other programs.
+- **Copy and paste buttons** answer at once.
+- **The box with the prompt** is three times as high, so you can read what you send.
 
-### New: plug or battery
+### Better: finding your hardware
 
-- **A plug or a battery with its charge** on every page, and as a small sign on the tray icon. Point at it to see why.
-- **The times you see are the real ones,** with the reason: "sleep after 1 minute (shorter on battery)".
-- **The history remembers it too,** so you can see later that the PC slept sooner because of the battery.
+- **Screens** with their name, size and resolution. The screen of a laptop is shown as "Built-in screen".
+- **Nothing gets lost.** The PC is asked in three parts at the same time. If one does not answer, it is asked again, and the others stay.
+- **It says what is missing,** so you can add it with one click.
+- **Two of the same** screen or drive count as two.
+- **Bluetooth** lists what is connected now, not every phone you ever paired.
+- **Graphics** inside the processor no longer count as a card with its own memory.
+- **Laptops start with laptop values** instead of those of a desktop. What you changed yourself stays.
+- **The prompt follows every change,** also the power supply, the hours and the number of screens.
 
-### New: settings that look after themselves
+### New in 1.7
 
-- **Worth checking:** if something will surprise you, such as sleeping after only 15 seconds, the dashboard says so. One click puts it right.
-- **Reset to default** for a page or for everything. Your ignored programs, connected tools, notifications and history stay.
-- **A small arrow** next to each changed value brings back that one.
-- **Try it: 15 seconds** now works one time. Your own times come back by themselves.
-- **Copy a report** under **App and updates**: your settings and the last 24 hours, to send to someone who helps you. Without keys or addresses.
-- **Copy as table** and **Copy as JSON** in the history now copy the timeline you are looking at.
+- **A plug or a battery** on every page and on the tray icon, with the times that really apply.
+- **Worth checking** tells you when a setting will surprise you, and puts it right with one click.
+- **Reset to default** for one value, a page or everything.
 
 ### Download
 

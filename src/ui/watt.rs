@@ -24,7 +24,6 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
                     let dark = ui.visuals().dark_mode;
-                    let mut any_spec_edited = false;
 
                     if !s.detected_specs.fetched && !s.watt_calc.manual_wizard_unlocked {
                         app_card_frame(ui).show(ui, |ui| {
@@ -191,7 +190,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                                                         });
                                                 }
                                                 1 => {
-                                                    any_spec_edited |= render_core_spec_pill(
+                                                    render_core_spec_pill(
                                                         ui,
                                                         dark,
                                                         max_core_w,
@@ -204,7 +203,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                                                     );
                                                 }
                                                 2 => {
-                                                    any_spec_edited |= render_core_spec_pill(
+                                                    render_core_spec_pill(
                                                         ui,
                                                         dark,
                                                         max_core_w,
@@ -217,7 +216,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                                                     );
                                                 }
                                                 3 => {
-                                                    any_spec_edited |= render_core_spec_pill(
+                                                    render_core_spec_pill(
                                                         ui,
                                                         dark,
                                                         max_core_w,
@@ -230,7 +229,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                                                     );
                                                 }
                                                 _ => {
-                                                    any_spec_edited |= render_core_spec_pill(
+                                                    render_core_spec_pill(
                                                         ui,
                                                         dark,
                                                         max_core_w,
@@ -250,7 +249,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                                 ui.add_space(4.0);
                             }
 
-                            any_spec_edited |= render_spec_bubble_category(
+                            render_spec_bubble_category(
                                 ui,
                                 dark,
                                 "storage",
@@ -277,7 +276,6 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                                 "e.g. LG 27GP850 1440p",
                             );
                             if mons_changed {
-                                any_spec_edited = true;
                                 if !specs.monitors.is_empty() {
                                     calc.monitor_count = specs.monitors.len() as u32;
                                     calc.monitor_models_note = specs.monitors.join(", ");
@@ -287,7 +285,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                             }
                             ui.add_space(4.0);
 
-                            any_spec_edited |= render_spec_bubble_category(
+                            render_spec_bubble_category(
                                 ui,
                                 dark,
                                 "network",
@@ -301,7 +299,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                             );
                             ui.add_space(4.0);
 
-                            any_spec_edited |= render_spec_bubble_category(
+                            render_spec_bubble_category(
                                 ui,
                                 dark,
                                 "bluetooth",
@@ -315,7 +313,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                             );
                             ui.add_space(4.0);
 
-                            any_spec_edited |= render_spec_bubble_category(
+                            render_spec_bubble_category(
                                 ui,
                                 dark,
                                 "audio",
@@ -329,7 +327,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                             );
                             ui.add_space(4.0);
 
-                            any_spec_edited |= render_spec_bubble_category(
+                            render_spec_bubble_category(
                                 ui,
                                 dark,
                                 "usb",
@@ -343,7 +341,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                             );
                             ui.add_space(4.0);
 
-                            any_spec_edited |= render_spec_bubble_category(
+                            render_spec_bubble_category(
                                 ui,
                                 dark,
                                 "cabinet",
@@ -410,15 +408,11 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                             ui.label(egui::RichText::new("Cabinet Cooling & ARGB:").strong().size(12.0).color(t.danger));
                             ui.horizontal(|ui| {
                                 ui.label("Case Fans:");
-                                if ui.add(egui::DragValue::new(&mut s.watt_calc.case_fan_count).range(0..=20)).changed() {
-                                    any_spec_edited = true;
-                                }
+                                ui.add(egui::DragValue::new(&mut s.watt_calc.case_fan_count).range(0..=20));
                             });
                             ui.horizontal(|ui| {
                                 ui.label("ARGB Fans:");
-                                if ui.add(egui::DragValue::new(&mut s.watt_calc.argb_fan_count).range(0..=20)).changed() {
-                                    any_spec_edited = true;
-                                }
+                                ui.add(egui::DragValue::new(&mut s.watt_calc.argb_fan_count).range(0..=20));
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Cooler:");
@@ -438,14 +432,11 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                                         ] {
                                             if ui.selectable_label(s.watt_calc.cooler_type == opt, opt).clicked() {
                                                 s.watt_calc.cooler_type = opt.to_string();
-                                                any_spec_edited = true;
                                             }
                                         }
                                     });
                             });
-                            if ui.checkbox(&mut s.watt_calc.has_rgb_strips_or_hub, "ARGB Hub / LED Strips").changed() {
-                                any_spec_edited = true;
-                            }
+                            ui.checkbox(&mut s.watt_calc.has_rgb_strips_or_hub, "ARGB Hub / LED Strips");
                         });
                         ui.add_space(4.0);
 
@@ -466,7 +457,6 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                                     };
                                     if !dest.iter().any(|x| x.eq_ignore_ascii_case(entry)) {
                                         dest.push(entry.to_string());
-                                        any_spec_edited = true;
                                     }
                                 }
                             }
@@ -476,9 +466,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("Extra Notes:").strong().size(12.0));
                             let note_w = (ui.available_width() - 95.0).clamp(180.0, 560.0);
-                            if ui.add(egui::TextEdit::singleline(&mut s.watt_calc.extra_gear_note).desired_width(note_w)).changed() {
-                                any_spec_edited = true;
-                            }
+                            ui.add(egui::TextEdit::singleline(&mut s.watt_calc.extra_gear_note).desired_width(note_w));
                         });
                         ui.add_space(5.0);
 
@@ -542,19 +530,9 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                                 let csym = s.config.currency_symbol.clone();
                                 if ui.add(egui::DragValue::new(&mut s.config.electricity_rate_kwh).prefix(&csym).suffix("/kWh").range(0.01..=50000.0).speed(0.1)).changed() {
                                     s.config_dirty = true;
-                                    any_spec_edited = true;
                                 }
                             });
                         });
-
-                        if any_spec_edited && !s.watt_calc.generated_prompt.is_empty() {
-                            s.watt_calc.generated_prompt = build_ai_watt_prompt(
-                                &s.detected_specs,
-                                &s.watt_calc,
-                                &s.config.currency_symbol,
-                                s.config.electricity_rate_kwh,
-                            );
-                        }
 
                         ui.add_space(6.0);
                         let bd = s.watt_calc.compute_breakdown();
@@ -615,6 +593,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                     ui.add_space(8.0);
 
                     // STEP 3: Generate Prompt & Reliable Clipboard Copy
+                    s.write_watt_prompt();
                     app_card_frame(ui).show(ui, |ui| {
                         ui.set_width((inner_w - 34.0).max(220.0));
                         ui.horizontal_wrapped(|ui| {
@@ -634,13 +613,8 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                             )
                             .clicked()
                             {
-                                let prompt = build_ai_watt_prompt(
-                                    &s.detected_specs,
-                                    &s.watt_calc,
-                                    &s.config.currency_symbol,
-                                    s.config.electricity_rate_kwh,
-                                );
-                                s.watt_calc.generated_prompt = prompt;
+                                s.watt_calc.written_prompt.clear();
+                                s.write_watt_prompt();
                                 s.set_toast("AI prompt updated with current specs & rates.");
                             }
                             if icon_button(
@@ -652,31 +626,16 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                             )
                             .clicked()
                             {
-                                if s.watt_calc.generated_prompt.is_empty() {
-                                    s.watt_calc.generated_prompt = build_ai_watt_prompt(
-                                        &s.detected_specs,
-                                        &s.watt_calc,
-                                        &s.config.currency_symbol,
-                                        s.config.electricity_rate_kwh,
-                                    );
-                                }
                                 copy_text_reliable(ui.ctx(), &s.watt_calc.generated_prompt);
-                                s.set_toast("Prompt copied to system clipboard. Paste into ChatGPT, Claude, or Gemini.");
+                                s.set_toast("Prompt copied. Paste it into ChatGPT, Claude or Gemini.");
                             }
                         });
                         ui.add_space(4.0);
-                        if s.watt_calc.generated_prompt.is_empty() {
-                            s.watt_calc.generated_prompt = build_ai_watt_prompt(
-                                &s.detected_specs,
-                                &s.watt_calc,
-                                &s.config.currency_symbol,
-                                s.config.electricity_rate_kwh,
-                            );
-                        }
                         let box_w = (inner_w - 42.0).max(200.0);
                         egui::ScrollArea::vertical()
                             .id_salt("ai_prompt_scroll")
-                            .max_height(130.0)
+                            .min_scrolled_height(200.0)
+                            .max_height(200.0)
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::TextEdit::multiline(&mut s.watt_calc.generated_prompt)
@@ -786,6 +745,7 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                         let box_w = (inner_w - 42.0).max(200.0);
                         egui::ScrollArea::vertical()
                             .id_salt("ai_resp_scroll")
+                            .min_scrolled_height(110.0)
                             .max_height(110.0)
                             .show(ui, |ui| {
                                 ui.add(
@@ -798,7 +758,8 @@ pub fn window(ctx: &egui::Context, s: &mut SharedState, state: &Arc<Mutex<Shared
                             });
                         if let Some(ref st) = s.watt_calc.ai_parse_status {
                             ui.add_space(4.0);
-                            ui.label(egui::RichText::new(st).strong().color(t.good));
+                            let colour = if st.starts_with("Error") { t.danger } else { t.good };
+                            ui.label(egui::RichText::new(st).strong().color(colour));
                         }
                         if !s.watt_calc.ai_notes.is_empty() {
                             ui.label(egui::RichText::new(&s.watt_calc.ai_notes).weak().size(11.5));

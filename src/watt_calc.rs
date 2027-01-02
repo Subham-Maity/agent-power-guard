@@ -166,12 +166,83 @@ pub struct DetectedSystemSpecs {
     pub is_modern_standby: bool,
 }
 
+impl DetectedSystemSpecs {
+    /// Keeps what an earlier scan found and this one did not, and says what is still missing.
+    pub fn complete_with(&mut self, before: &Self) -> Vec<&'static str> {
+        for (now, old) in [
+            (&mut self.motherboard, &before.motherboard),
+            (&mut self.gpu_name, &before.gpu_name),
+        ] {
+            if now.is_empty() {
+                now.clone_from(old);
+            }
+        }
+        for (now, old) in [
+            (&mut self.storage_drives, &before.storage_drives),
+            (&mut self.monitors, &before.monitors),
+            (&mut self.network_adapters, &before.network_adapters),
+            (&mut self.audio_devices, &before.audio_devices),
+            (&mut self.usb_peripherals, &before.usb_peripherals),
+        ] {
+            if now.is_empty() {
+                now.clone_from(old);
+            }
+        }
+        [
+            ("the model", self.motherboard.is_empty()),
+            ("the graphics card", self.gpu_name.is_empty()),
+            ("the drives", self.storage_drives.is_empty()),
+            ("the screens", self.monitors.is_empty()),
+        ]
+        .into_iter()
+        .filter_map(|(what, missing)| missing.then_some(what))
+        .collect()
+    }
+}
+
+/// Without characters nobody can see. A zero in the middle of a text makes every other program
+/// stop reading there: a screen without a name once cut off everything behind it.
+pub fn clean_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .chars()
+        .filter(|c| {
+            matches!(c, '\n' | '\t')
+                || !(c.is_control() || matches!(c, '\u{200B}' | '\u{FEFF}' | '\u{FFFD}'))
+        })
+        .collect()
+}
+
+/// Two of the same screen or drive are two, not one.
+pub fn number_same(items: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let item = clean_text(&item)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if item.is_empty() {
+            continue;
+        }
+        let mut name = item.clone();
+        let mut number = 2;
+        while out.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
+            name = format!("{} #{}", item, number);
+            number += 1;
+        }
+        out.push(name);
+    }
+    out
+}
+
 /// Trim entries, remove blanks, and deduplicate case-insensitively while preserving order.
 pub fn dedupe_clean_list(items: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = Vec::new();
     for item in items {
-        let trimmed = item.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = clean_text(&item)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         if trimmed.is_empty() {
             continue;
         }
@@ -268,6 +339,8 @@ pub struct WattCalculatorState {
     pub daily_idle_sleep_hours: f32,
 
     pub generated_prompt: String,
+    /// The prompt as the app wrote it, to notice when a detail has changed
+    pub written_prompt: String,
     pub ai_response_input: String,
     pub ai_notes: String,
     pub ai_parse_status: Option<String>,
@@ -306,6 +379,7 @@ impl Default for WattCalculatorState {
             daily_idle_sleep_hours: 10.0,
 
             generated_prompt: String::new(),
+            written_prompt: String::new(),
             ai_response_input: String::new(),
             ai_notes: String::new(),
             ai_parse_status: None,
@@ -329,6 +403,32 @@ pub struct ComputedWattBreakdown {
 }
 
 impl WattCalculatorState {
+    /// Starting values for a laptop. What was already changed by hand stays.
+    pub fn use_laptop_values(&mut self, own_graphics_card: bool, only_built_in_screen: bool) {
+        let normal = Self::default();
+        let set = |value: &mut f32, old: f32, new: f32| {
+            if *value == old {
+                *value = new;
+            }
+        };
+        set(&mut self.cpu_idle_w, normal.cpu_idle_w, 6.0);
+        let gpu = if own_graphics_card { 8.0 } else { 1.0 };
+        set(&mut self.gpu_idle_w, normal.gpu_idle_w, gpu);
+        set(
+            &mut self.mobo_ram_ssd_fans_w,
+            normal.mobo_ram_ssd_fans_w,
+            5.0,
+        );
+        set(&mut self.peripherals_w, normal.peripherals_w, 2.0);
+        if only_built_in_screen {
+            // 50 is what the app starts with, for a desktop
+            set(&mut self.monitor_each_w, 50.0, 5.0);
+        }
+        if self.psu_wattage == normal.psu_wattage {
+            self.psu_wattage = if own_graphics_card { 180 } else { 65 };
+        }
+    }
+
     pub fn compute_breakdown(&self) -> ComputedWattBreakdown {
         let total_monitor_watts =
             (self.monitor_each_w.max(0.0)) * (self.monitor_count.max(1) as f32);
@@ -437,10 +537,22 @@ pub fn build_ai_watt_prompt(
     } else {
         specs.monitors.join(", ")
     };
-    let gpu_pwr = specs
-        .gpu_live_power_w
-        .map(|w| format!("{:.1} W current board draw", w))
-        .unwrap_or_else(|| "N/A".to_string());
+    let mut gpu_line = if specs.gpu_name.is_empty() {
+        "Integrated / Unknown".to_string()
+    } else if specs.gpu_vram_gb > 0.0 {
+        format!("{} ({:.1} GB VRAM)", specs.gpu_name, specs.gpu_vram_gb)
+    } else {
+        format!("{} (shares the system memory)", specs.gpu_name)
+    };
+    if let Some(w) = specs.gpu_live_power_w {
+        gpu_line += &format!(", {:.1} W right now", w);
+    }
+    // The example must not pull the answer towards a desktop
+    let example: [u32; 8] = if specs.is_laptop {
+        [22, 5, 1, 6, 1, 5, 2, 88]
+    } else {
+        [115, 25, 3, 20, 18, 28, 8, 85]
+    };
     let ram_line = if !specs.ram_details.is_empty() {
         specs.ram_details.clone()
     } else if specs.ram_gb > 0.0 {
@@ -494,7 +606,7 @@ pub fn build_ai_watt_prompt(
     };
     let cpu_threads = specs.cpu_logical_threads.max(specs.cpu_cores);
 
-    format!(
+    let prompt = format!(
         "Estimate accurate wall-plug power consumption (watts) for my computer so I can configure Agent Power Guard.\n\n\
 Detected System Specs:\n\
 - OS: {}\n\
@@ -502,7 +614,7 @@ Detected System Specs:\n\
 - Motherboard / System: {}\n\
 - CPU: {} ({} cores / {} threads)\n\
 - RAM: {}\n\
-- GPU: {} ({:.1} GB VRAM, {})\n\
+- GPU: {}\n\
 - Physical Storage Drives: {}\n\
 - Detected Displays: {}\n\
 - Network (Wi-Fi / LAN): {}\n\
@@ -516,16 +628,16 @@ Manual Hardware & Usage Inputs:\n\
 - Additional gear / notes: {}\n\
 - Electricity rate: {}{:.2}/kWh\n\
 - Typical usage: {:.1}h active/day, {:.1}h idle that should sleep/day\n\n\
-Reply ONLY with a single JSON object using these exact keys (numbers in watts / tariff, no extra markdown):\n\
+Reply ONLY with a single JSON object using these exact keys, with your own numbers in place of the examples (watts / tariff, no extra markdown):\n\
 {{\n\
-  \"active_watts\": 115,\n\
-  \"monitor_watts\": 25,\n\
-  \"sleep_watts\": 3,\n\
-  \"cpu_idle_w\": 20,\n\
-  \"gpu_idle_w\": 18,\n\
-  \"mobo_ram_ssd_fans_w\": 28,\n\
-  \"peripherals_w\": 8,\n\
-  \"psu_efficiency_pct\": 85,\n\
+  \"active_watts\": {},\n\
+  \"monitor_watts\": {},\n\
+  \"sleep_watts\": {},\n\
+  \"cpu_idle_w\": {},\n\
+  \"gpu_idle_w\": {},\n\
+  \"mobo_ram_ssd_fans_w\": {},\n\
+  \"peripherals_w\": {},\n\
+  \"psu_efficiency_pct\": {},\n\
   \"currency_symbol\": \"{}\",\n\
   \"electricity_rate_kwh\": {:.2},\n\
   \"notes\": \"Brief component-by-component idle wattage summary\"\n\
@@ -537,9 +649,7 @@ Reply ONLY with a single JSON object using these exact keys (numbers in watts / 
         specs.cpu_cores,
         cpu_threads,
         ram_line,
-        if specs.gpu_name.is_empty() { "Integrated / Unknown" } else { &specs.gpu_name },
-        specs.gpu_vram_gb,
-        gpu_pwr,
+        gpu_line,
         storage_line,
         monitors_detected,
         network_line,
@@ -557,9 +667,18 @@ Reply ONLY with a single JSON object using these exact keys (numbers in watts / 
         rate_per_kwh,
         calc.daily_active_hours,
         calc.daily_idle_sleep_hours,
+        example[0],
+        example[1],
+        example[2],
+        example[3],
+        example[4],
+        example[5],
+        example[6],
+        example[7],
         currency_symbol,
         rate_per_kwh,
-    )
+    );
+    clean_text(&prompt)
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -910,5 +1029,62 @@ mod tests {
         assert_eq!(v["is_modern_standby"].as_bool(), Some(true));
         let gpus = v["gpus"].as_array().expect("gpus array");
         assert_eq!(gpus.len(), 2);
+    }
+
+    #[test]
+    fn test_a_screen_without_a_name_does_not_cut_the_prompt() {
+        // What a laptop really sent: one zero instead of a name
+        let specs = DetectedSystemSpecs {
+            is_laptop: true,
+            cpu_brand: "12th Gen\0 Intel(R) Core(TM) i5-1235U".to_string(),
+            monitors: vec!["\0".to_string()],
+            ..Default::default()
+        };
+        let prompt = build_ai_watt_prompt(&specs, &WattCalculatorState::default(), "₹", 10.0);
+        assert!(prompt.chars().all(|c| c == '\n' || !c.is_control()));
+        assert!(prompt.contains("12th Gen Intel(R)"));
+        assert!(prompt.contains("Reply ONLY with a single JSON object"));
+        assert!(prompt.contains("₹10.00/kWh"));
+        // The example in it is a valid answer for a laptop
+        let example = parse_ai_watt_response(&prompt).unwrap();
+        assert_eq!(example.active_watts, Some(22.0));
+        assert_eq!(example.psu_efficiency_pct, Some(88.0));
+        assert_eq!(clean_text("a\r\nb\0\u{FEFF}c\td"), "a\nbc\td");
+        assert!(dedupe_clean_list(vec!["\0".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn test_two_of_the_same_are_two() {
+        let names = ["Dell U2419H", "", "Dell  U2419H", "LG"].map(str::to_string);
+        assert_eq!(
+            number_same(names.to_vec()),
+            ["Dell U2419H", "Dell U2419H #2", "LG"]
+        );
+    }
+
+    #[test]
+    fn test_a_failed_scan_keeps_what_was_found_before() {
+        let before = DetectedSystemSpecs {
+            gpu_name: "Some GPU".to_string(),
+            monitors: vec!["Screen".to_string()],
+            ..Default::default()
+        };
+        let mut now = DetectedSystemSpecs::default();
+        assert_eq!(now.complete_with(&before), ["the model", "the drives"]);
+        assert_eq!(now.gpu_name, "Some GPU");
+        assert_eq!(now.monitors.len(), 1);
+    }
+
+    #[test]
+    fn test_laptop_values_keep_your_own() {
+        let mut calc = WattCalculatorState {
+            monitor_each_w: 50.0,
+            cpu_idle_w: 9.0,
+            ..Default::default()
+        };
+        calc.use_laptop_values(false, true);
+        assert_eq!(calc.cpu_idle_w, 9.0);
+        assert_eq!((calc.monitor_each_w, calc.psu_wattage), (5.0, 65));
+        assert!(calc.compute_breakdown().total_active_watts < 30.0);
     }
 }

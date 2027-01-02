@@ -10,6 +10,7 @@ pub mod diag;
 pub mod display;
 pub mod evaluator;
 pub mod fade;
+pub mod hardware;
 pub mod intent;
 pub mod jobs;
 pub mod pads;
@@ -48,7 +49,7 @@ use crate::power::{get_battery_status, BatteryStatus};
 use crate::signal::SuggestedThresholds;
 use crate::ui::AgentPowerGuardApp;
 use crate::watt_calc::{
-    build_ai_watt_prompt, compute_power_projection, dedupe_clean_list, format_ram_sticks_summary,
+    build_ai_watt_prompt, clean_text, compute_power_projection, dedupe_clean_list,
     normalize_currency_input, parse_ai_watt_response, DetectedSystemSpecs, WattCalculatorState,
     MAJOR_CURRENCIES,
 };
@@ -1815,6 +1816,20 @@ impl SharedState {
             ));
         }
         s
+    }
+
+    /// Writes the prompt again when a detail has changed. Until then, what was typed into it stays.
+    pub fn write_watt_prompt(&mut self) {
+        let prompt = build_ai_watt_prompt(
+            &self.detected_specs,
+            &self.watt_calc,
+            &self.config.currency_symbol,
+            self.config.electricity_rate_kwh,
+        );
+        if prompt != self.watt_calc.written_prompt {
+            self.watt_calc.generated_prompt.clone_from(&prompt);
+            self.watt_calc.written_prompt = prompt;
+        }
     }
 
     pub fn set_toast(&mut self, text: impl Into<String>) {
@@ -5978,1020 +5993,6 @@ pub fn install_downloaded_update(downloaded: &PathBuf) -> Result<(), String> {
     }
 }
 
-#[derive(Default)]
-struct PlatformHwDetails {
-    motherboard: String,
-    ram_details: String,
-    gpu_name: String,
-    gpu_vram_gb: f32,
-    storage_drives: Vec<String>,
-    monitors: Vec<String>,
-    network_adapters: Vec<String>,
-    bluetooth_devices: Vec<String>,
-    audio_devices: Vec<String>,
-    usb_peripherals: Vec<String>,
-    cabinet_cooling: Vec<String>,
-    is_laptop_override: Option<bool>,
-    is_modern_standby: bool,
-}
-
-/// Move detected USB ARGB/RGB/fan controllers (e.g. Gigabyte ITE Device, Corsair, NZXT, Lian Li)
-/// out of generic USB peripherals into `cabinet_cooling` with readable labels.
-fn classify_rgb_and_cooling_peripherals(
-    usb_peripherals: &mut Vec<String>,
-    cabinet_cooling: &mut Vec<String>,
-) {
-    let mut kept_usb = Vec::with_capacity(usb_peripherals.len());
-    for item in usb_peripherals.drain(..) {
-        let lower = item.to_ascii_lowercase();
-        if lower == "ite device" || lower.contains("ite829") || lower.contains("ite570") {
-            cabinet_cooling.push("Motherboard ARGB Controller (ITE Device)".to_string());
-        } else if lower.contains("icue")
-            || lower.contains("commander")
-            || lower.contains("lighting node")
-            || lower.contains("kraken")
-            || lower.contains("nzxt")
-            || lower.contains("lian li")
-            || lower.contains("uni fan")
-            || lower.contains("aura led")
-            || lower.contains("mystic light")
-            || lower.contains("rgb controller")
-            || lower.contains("argb")
-        {
-            cabinet_cooling.push(item);
-        } else {
-            kept_usb.push(item);
-        }
-    }
-    *usb_peripherals = dedupe_clean_list(kept_usb);
-    *cabinet_cooling = dedupe_clean_list(std::mem::take(cabinet_cooling));
-}
-
-#[cfg(windows)]
-fn fetch_platform_hw_details(ram_gb: f32) -> PlatformHwDetails {
-    let mut hw = PlatformHwDetails::default();
-    let ps = r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;
-$OutputEncoding = [System.Text.Encoding]::UTF8;
-$ErrorActionPreference = 'SilentlyContinue'
-$out = [ordered]@{}
-
-# Section 1: Motherboard & System Model
-try {
-    $cs = Get-CimInstance Win32_ComputerSystem | Select-Object -First 1 Manufacturer, Model
-    $bb = Get-CimInstance Win32_BaseBoard | Select-Object -First 1 Manufacturer, Product
-    $mb = ""
-    if ($cs -and $cs.Model -and $cs.Model -notmatch 'System Product Name|To be filled by O.E.M.') {
-        $mb = ("$($cs.Manufacturer) $($cs.Model)").Trim()
-    } elseif ($bb) {
-        $mb = ("$($bb.Manufacturer) $($bb.Product)").Trim()
-    }
-    if ($mb) { $out.motherboard = $mb }
-} catch {}
-
-# Section 2: RAM Sticks
-try {
-    $ddrMap = @{
-        20 = 'DDR'; 21 = 'DDR2'; 22 = 'DDR2'; 24 = 'DDR3';
-        26 = 'DDR4'; 27 = 'LPDDR'; 28 = 'LPDDR2'; 29 = 'LPDDR3';
-        30 = 'LPDDR4'; 34 = 'DDR5'; 35 = 'LPDDR5'
-    }
-    $out.ram_sticks = @(Get-CimInstance Win32_PhysicalMemory | ForEach-Object {
-        $gb = [math]::Round([double]$_.Capacity / 1GB, 1)
-        $spd = if ($_.ConfiguredClockSpeed -gt 0) { [int]$_.ConfiguredClockSpeed } else { [int]$_.Speed }
-        $gen = $ddrMap[[int]$_.SMBIOSMemoryType]
-        if (-not $gen) { $gen = '' }
-        [ordered]@{
-            gb = $gb
-            gen = $gen
-            speed = $spd
-            mfg = ("$($_.Manufacturer)").Trim()
-            part = ("$($_.PartNumber)").Trim()
-        }
-    })
-} catch {}
-
-# Section 3: Storage
-try {
-    $busMap = @{ 7='USB'; 8='RAID'; 11='SATA'; 12='SAS'; 17='NVMe' }
-    $mediaMap = @{ 3='HDD'; 4='SSD'; 5='SCM' }
-    $disks = @()
-    try {
-        $pd = @(Get-CimInstance -Namespace root\Microsoft\Windows\Storage -ClassName MSFT_PhysicalDisk)
-        foreach ($d in $pd) {
-            $gb = [math]::Round([double]$d.Size / 1GB, 0)
-            $bus = $busMap[[int]$d.BusType]
-            $med = $mediaMap[[int]$d.MediaType]
-            $kindStr = (@($bus, $med) | Where-Object { $_ }) -join ' '
-            $name = ("$($d.FriendlyName)").Trim()
-            if ($name -and $gb -gt 0 -and $name -notmatch 'Virtual Disk|Msft Virtual') {
-                if ($kindStr) { $disks += "$name ($kindStr, $gb GB)" } else { $disks += "$name ($gb GB)" }
-            }
-        }
-    } catch {}
-    if ($disks.Count -eq 0) {
-        foreach ($d in @(Get-CimInstance Win32_DiskDrive)) {
-            $gb = [math]::Round([double]$d.Size / 1GB, 0)
-            $name = ("$($d.Model)").Trim()
-            $iface = ("$($d.InterfaceType)").Trim()
-            if ($name -and $gb -gt 0 -and $name -notmatch 'Virtual Disk|Msft Virtual') {
-                if ($iface) { $disks += "$name ($iface, $gb GB)" } else { $disks += "$name ($gb GB)" }
-            }
-        }
-    }
-    $out.storage_drives = @($disks | Select-Object -Unique)
-} catch {}
-
-# Section 4: GPU & VRAM
-try {
-    $regVram = @{}
-    Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue | ForEach-Object {
-        $desc = "$($_.'DriverDesc')".Trim()
-        $qw = $_.'HardwareInformation.qwMemorySize'
-        if ($desc -and $qw -is [System.ValueType] -and [double]$qw -gt 0) {
-            $regVram[$desc] = [math]::Round([double]$qw / 1GB, 1)
-        }
-    }
-    $out.gpus = @(Get-CimInstance Win32_VideoController | ForEach-Object {
-        $gname = "$($_.Name)".Trim()
-        $vgb = if ($regVram.ContainsKey($gname)) { $regVram[$gname] } else { [math]::Round([double]$_.AdapterRAM / 1GB, 1) }
-        [ordered]@{ name = $gname; vram = $vgb }
-    })
-} catch {}
-
-# Section 5: Displays
-try {
-    $mons = @()
-    try {
-        foreach ($m in @(Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorID)) {
-            $n = ($m.UserFriendlyName | Where-Object { $_ -ne 0 } | ForEach-Object { [char]$_ }) -join ''
-            if ($n.Trim()) { $mons += $n.Trim() }
-        }
-    } catch {}
-    if ($mons.Count -eq 0) {
-        $mons = @(Get-CimInstance Win32_DesktopMonitor | ForEach-Object { "$($_.Name)".Trim() } | Where-Object { $_ })
-    }
-    $out.monitors = @($mons | Select-Object -Unique)
-} catch {}
-
-# Section 6: Chassis & Standby Mode
-try {
-    $ch = (Get-CimInstance Win32_SystemEnclosure | Select-Object -First 1 -ExpandProperty ChassisTypes)
-    $out.chassis = @($ch)
-} catch {}
-try {
-    $a = & powercfg /a 2>$null
-    $out.is_modern_standby = ($a -match 'Standby \(S0 Low Power Idle\)')
-} catch {}
-
-# Section 7: Network & Bluetooth
-try {
-    $nets = @()
-    Get-CimInstance Win32_NetworkAdapter | Where-Object {
-        $_.PhysicalAdapter -eq $true -and $_.Name -notmatch 'Virtual|Hyper-V|TAP|VPN|WAN Miniport|Bluetooth|Loopback|Kernel Debug'
-    } | ForEach-Object {
-        $kind = if ($_.Name -match 'Wi-Fi|WiFi|Wireless|802\.11|WLAN|AX\d{3}|BE\d{3}' -or $_.NetConnectionID -match 'Wi-Fi|WLAN') { 'Wi-Fi' } else { 'LAN' }
-        $st = if ($_.NetConnectionStatus -eq 2) { 'Connected' } else { 'Idle' }
-        if ($_.Name) { $nets += "${kind}: $($_.Name.Trim()) [$st]" }
-    }
-    $out.network = @($nets | Select-Object -Unique)
-} catch {}
-try {
-    $bt = @()
-    Get-CimInstance Win32_PnPEntity | Where-Object {
-        $_.Present -eq $true -and ($_.PNPClass -eq 'Bluetooth' -or $_.Service -match 'BTH|RFCOMM') -and
-        $_.Name -notmatch 'Enumerator|Transport|Protocol|Service|Profile|Device Identification|Avrcp|A2dp|Hands-Free|Standard Serial over Bluetooth|RFCOMM'
-    } | ForEach-Object {
-        if ($_.Name) { $bt += $_.Name.Trim() }
-    }
-    $out.bluetooth = @($bt | Select-Object -Unique)
-} catch {}
-
-# Section 8: Audio & Peripherals
-try {
-    $aud = @()
-    Get-CimInstance Win32_SoundDevice | Where-Object { $_.Status -eq 'OK' } | ForEach-Object {
-        if ($_.Name -and $_.Name -notmatch 'Virtual|VB-Audio|FxSound|^High Definition Audio Device$|^USB Audio 2\.0$') { $aud += $_.Name.Trim() }
-    }
-    Get-CimInstance Win32_PnPEntity | Where-Object {
-        $_.Present -eq $true -and $_.PNPClass -eq 'AudioEndpoint' -and $_.Name -notmatch 'VB-Audio|FxSound'
-    } | ForEach-Object {
-        if ($_.Name) { $aud += $_.Name.Trim() }
-    }
-    $out.audio = @($aud | Select-Object -Unique)
-} catch {}
-try {
-    $periph = @()
-    Get-CimInstance Win32_PointingDevice | ForEach-Object {
-        if ($_.Name -and $_.Name -notmatch 'HID-compliant mouse|PS/2|USB Input Device') { $periph += "Mouse: $($_.Name.Trim())" }
-    }
-    Get-CimInstance Win32_Keyboard | ForEach-Object {
-        if ($_.Name -and $_.Name -notmatch 'Enhanced \(101|HID Keyboard Device|Standard PS/2') { $periph += "Keyboard: $($_.Name.Trim())" }
-    }
-    $usbParents = @(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -match '^USB\\VID_' -and $_.InstanceId -notmatch '&MI_' })
-    $usbIds = @($usbParents | ForEach-Object { $_.InstanceId })
-    if ($usbIds.Count -gt 0) {
-        Get-PnpDeviceProperty -InstanceId $usbIds -KeyName 'DEVPKEY_Device_BusReportedDeviceDesc' | ForEach-Object {
-            if ($_.Data) {
-                $d = "$($_.Data)".Trim()
-                if ($d -and $d -notmatch 'USB Mass Storage|USB Composite|Generic USB|Root Hub|Input Device|UASP') {
-                    $periph += $d
-                }
-            }
-        }
-    }
-    Get-CimInstance Win32_PnPEntity | Where-Object {
-        $_.Present -eq $true -and ($_.PNPClass -eq 'Camera' -or $_.PNPClass -eq 'Image')
-    } | ForEach-Object {
-        if ($_.Name) { $periph += "Camera: $($_.Name.Trim())" }
-    }
-    $out.peripherals = @($periph | Select-Object -Unique)
-} catch {}
-
-$out | ConvertTo-Json -Depth 4 -Compress
-"#;
-
-    let json_arr_str = |v: &serde_json::Value, key: &str| -> Vec<String> {
-        dedupe_clean_list(
-            v.get(key)
-                .and_then(|a| a.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        )
-    };
-
-    if let Ok(out) = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        let stdout_str = String::from_utf8_lossy(&out.stdout);
-        let parse_result = serde_json::from_str::<serde_json::Value>(&stdout_str);
-
-        // Diagnostic logging: hwscan.log
-        let cfg_path = get_config_path();
-        let log_dir = cfg_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join("logs");
-        let _ = std::fs::create_dir_all(&log_dir);
-        let log_file = log_dir.join("hwscan.log");
-        let log_entry = format!(
-            "[{:?}] ExitCode: {:?}, StdoutLen: {}, StderrLen: {}, ParseOk: {}\nStderr: {}\n",
-            std::time::SystemTime::now(),
-            out.status.code(),
-            out.stdout.len(),
-            out.stderr.len(),
-            parse_result.is_ok(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let _ = std::fs::write(&log_file, log_entry);
-
-        if out.status.success() {
-            if let Ok(v) = parse_result {
-                if let Some(mb) = v.get("motherboard").and_then(|x| x.as_str()) {
-                    hw.motherboard = mb.trim().to_string();
-                }
-                if let Some(arr) = v.get("ram_sticks").and_then(|x| x.as_array()) {
-                    let mut sticks = Vec::new();
-                    for st in arr {
-                        let gb = st.get("gb").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-                        if gb <= 0.0 {
-                            continue;
-                        }
-                        let gen = st
-                            .get("gen")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let speed = st.get("speed").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                        let part = st
-                            .get("part")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.trim())
-                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
-                            .map(|s| s.to_string())
-                            .or_else(|| {
-                                st.get("mfg")
-                                    .and_then(|x| x.as_str())
-                                    .map(|s| s.trim())
-                                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
-                                    .map(|s| s.to_string())
-                            })
-                            .unwrap_or_default();
-                        sticks.push((gb, gen, speed, part));
-                    }
-                    hw.ram_details = format_ram_sticks_summary(ram_gb, &sticks);
-                }
-                if let Some(arr) = v.get("gpus").and_then(|g| g.as_array()) {
-                    let names: Vec<String> = arr
-                        .iter()
-                        .filter_map(|g| g.get("name").and_then(|n| n.as_str()).map(str::to_string))
-                        .collect();
-                    hw.gpu_name = names.join(" + ");
-                    hw.gpu_vram_gb = arr
-                        .iter()
-                        .filter_map(|g| g.get("vram").and_then(|x| x.as_f64()))
-                        .map(|x| x as f32)
-                        .fold(0.0, f32::max);
-                }
-                hw.storage_drives = json_arr_str(&v, "storage_drives");
-                hw.monitors = json_arr_str(&v, "monitors");
-                hw.network_adapters = json_arr_str(&v, "network");
-                hw.bluetooth_devices = json_arr_str(&v, "bluetooth");
-                hw.audio_devices = json_arr_str(&v, "audio");
-                hw.usb_peripherals = json_arr_str(&v, "peripherals");
-                if let Some(arr) = v.get("chassis").and_then(|c| c.as_array()) {
-                    for c in arr {
-                        if let Some(code) = c.as_u64() {
-                            if matches!(code, 8 | 9 | 10 | 14 | 30 | 31 | 32) {
-                                hw.is_laptop_override = Some(true);
-                            }
-                        }
-                    }
-                }
-                if let Some(ms) = v.get("is_modern_standby").and_then(|x| x.as_bool()) {
-                    hw.is_modern_standby = ms;
-                }
-            }
-        }
-    }
-    hw
-}
-
-#[cfg(target_os = "linux")]
-fn fetch_platform_hw_details(ram_gb: f32) -> PlatformHwDetails {
-    let mut hw = PlatformHwDetails::default();
-    let read_trim = |p: &str| -> String {
-        std::fs::read_to_string(p)
-            .unwrap_or_default()
-            .trim()
-            .to_string()
-    };
-
-    // Motherboard / System model + chassis form factor
-    let b_vendor = read_trim("/sys/class/dmi/id/board_vendor");
-    let b_name = read_trim("/sys/class/dmi/id/board_name");
-    let board = format!("{} {}", b_vendor, b_name).trim().to_string();
-    if !board.is_empty() {
-        hw.motherboard = board;
-    } else {
-        let s_vendor = read_trim("/sys/class/dmi/id/sys_vendor");
-        let p_name = read_trim("/sys/class/dmi/id/product_name");
-        hw.motherboard = format!("{} {}", s_vendor, p_name).trim().to_string();
-    }
-    if let Ok(ct) = read_trim("/sys/class/dmi/id/chassis_type").parse::<u64>() {
-        if matches!(ct, 8 | 9 | 10 | 14 | 30 | 31 | 32) {
-            hw.is_laptop_override = Some(true);
-        }
-    }
-
-    // RAM summary (checks optional non-root lshw if installed, otherwise clear total)
-    let mut ram_sticks: Vec<(f32, String, u32, String)> = Vec::new();
-    if let Ok(out) = Command::new("lshw")
-        .args(["-C", "memory", "-json", "-quiet"])
-        .output()
-    {
-        if out.status.success() {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                fn collect_lshw_dimms(
-                    v: &serde_json::Value,
-                    out: &mut Vec<(f32, String, u32, String)>,
-                ) {
-                    if let Some(arr) = v.as_array() {
-                        for item in arr {
-                            collect_lshw_dimms(item, out);
-                        }
-                        return;
-                    }
-                    let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                    if id.starts_with("bank") {
-                        let size_bytes = v.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
-                        if size_bytes > 0 {
-                            let gb = (size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) as f32;
-                            let desc = v.get("description").and_then(|x| x.as_str()).unwrap_or("");
-                            let gen = ["DDR5", "DDR4", "DDR3", "LPDDR5", "LPDDR4"]
-                                .iter()
-                                .find(|g| desc.to_ascii_uppercase().contains(*g))
-                                .unwrap_or(&"")
-                                .to_string();
-                            let clock_hz = v.get("clock").and_then(|x| x.as_u64()).unwrap_or(0);
-                            let mhz = if clock_hz > 1_000_000 {
-                                (clock_hz / 1_000_000) as u32
-                            } else {
-                                0
-                            };
-                            let part = v
-                                .get("product")
-                                .or_else(|| v.get("vendor"))
-                                .and_then(|x| x.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            out.push((gb, gen, mhz, part));
-                        }
-                    }
-                    if let Some(children) = v.get("children") {
-                        collect_lshw_dimms(children, out);
-                    }
-                }
-                collect_lshw_dimms(&val, &mut ram_sticks);
-            }
-        }
-    }
-    hw.ram_details = format_ram_sticks_summary(ram_gb, &ram_sticks);
-
-    // Physical Storage Drives via lsblk -J (never mounted partitions)
-    let mut drives = Vec::new();
-    if let Ok(out) = Command::new("lsblk")
-        .args(["-J", "-b", "-o", "NAME,MODEL,SIZE,ROTA,TYPE,TRAN"])
-        .output()
-    {
-        if out.status.success() {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                if let Some(arr) = v.get("blockdevices").and_then(|b| b.as_array()) {
-                    for dev in arr {
-                        let dtype = dev.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                        if dtype != "disk" {
-                            continue;
-                        }
-                        let name = dev.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                        let size_b = dev
-                            .get("size")
-                            .and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()))
-                            .unwrap_or(0);
-                        if size_b < 1_000_000_000 {
-                            continue;
-                        }
-                        let gb = (size_b as f64 / 1_000_000_000.0).round() as u64;
-                        let model = dev
-                            .get("model")
-                            .and_then(|x| x.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(name);
-                        let tran = dev
-                            .get("tran")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_ascii_uppercase();
-                        let rota = dev.get("rota").and_then(|x| x.as_bool());
-                        let media = match rota {
-                            Some(false) => "SSD",
-                            Some(true) => "HDD",
-                            None => "",
-                        };
-                        let kind = [tran.as_str(), media]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if kind.is_empty() {
-                            drives.push(format!("{} ({} GB)", model, gb));
-                        } else {
-                            drives.push(format!("{} ({}, {} GB)", model, kind, gb));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if drives.is_empty() {
-        if let Ok(entries) = std::fs::read_dir("/sys/block") {
-            for entry in entries.flatten() {
-                let bname = entry.file_name().to_string_lossy().to_string();
-                if bname.starts_with("loop")
-                    || bname.starts_with("ram")
-                    || bname.starts_with("zram")
-                {
-                    continue;
-                }
-                let base = entry.path();
-                let sectors: u64 = std::fs::read_to_string(base.join("size"))
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                    .unwrap_or(0);
-                let gb = (sectors * 512) / 1_000_000_000;
-                if gb == 0 {
-                    continue;
-                }
-                let model = std::fs::read_to_string(base.join("device/model"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                let rota = std::fs::read_to_string(base.join("queue/rotational"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                let media = if bname.starts_with("nvme") {
-                    "NVMe SSD"
-                } else if rota == "0" {
-                    "SSD"
-                } else if rota == "1" {
-                    "HDD"
-                } else {
-                    "Disk"
-                };
-                let label = if model.is_empty() { &bname } else { &model };
-                drives.push(format!("{} ({}, {} GB)", label, media, gb));
-            }
-        }
-    }
-    hw.storage_drives = dedupe_clean_list(drives);
-
-    // GPU + optional VRAM via nvidia-smi / AMD sysfs
-    let mut gpus = Vec::new();
-    if let Ok(out) = Command::new("lspci").arg("-mm").output() {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            for line in txt.lines() {
-                if line.contains("VGA compatible controller")
-                    || line.contains("3D controller")
-                    || line.contains("Display controller")
-                {
-                    let fields: Vec<&str> = line.split('"').collect();
-                    if fields.len() >= 6 {
-                        gpus.push(format!("{} {}", fields[3], fields[5]).trim().to_string());
-                    } else {
-                        gpus.push(line.to_string());
-                    }
-                }
-            }
-        }
-    }
-    hw.gpu_name = dedupe_clean_list(gpus).join(" + ");
-    if let Ok(out) = Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-        .output()
-    {
-        if out.status.success() {
-            if let Some(mb) = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .next()
-                .and_then(|l| l.trim().parse::<f32>().ok())
-            {
-                hw.gpu_vram_gb = (mb / 1024.0 * 10.0).round() / 10.0;
-            }
-        }
-    }
-    if hw.gpu_vram_gb <= 0.0 {
-        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-            for e in entries.flatten() {
-                let p = e.path().join("device/mem_info_vram_total");
-                if let Ok(bytes_str) = std::fs::read_to_string(p) {
-                    if let Ok(b) = bytes_str.trim().parse::<f64>() {
-                        hw.gpu_vram_gb = hw.gpu_vram_gb.max((b / 1073741824.0) as f32);
-                    }
-                }
-            }
-        }
-    }
-
-    // Monitors (xrandr + DRM sysfs fallback for Wayland)
-    let mut mons = Vec::new();
-    if let Ok(out) = Command::new("xrandr").arg("--listmonitors").output() {
-        if out.status.success() {
-            let txt = String::from_utf8_lossy(&out.stdout);
-            for line in txt.lines().skip(1) {
-                let t = line.trim();
-                if !t.is_empty() {
-                    mons.push(t.to_string());
-                }
-            }
-        }
-    }
-    if mons.is_empty() {
-        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
-            for e in entries.flatten() {
-                let p = e.path();
-                if read_trim(&p.join("status").to_string_lossy()) == "connected" {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    mons.push(name);
-                }
-            }
-        }
-    }
-    hw.monitors = dedupe_clean_list(mons);
-
-    // Network (Wi-Fi / LAN)
-    let mut nets = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-        for e in entries.flatten() {
-            let ifname = e.file_name().to_string_lossy().to_string();
-            if ifname == "lo"
-                || ifname.starts_with("docker")
-                || ifname.starts_with("veth")
-                || ifname.starts_with("br-")
-                || ifname.starts_with("virbr")
-                || ifname.starts_with("tun")
-                || ifname.starts_with("tap")
-                || ifname.starts_with("wg")
-            {
-                continue;
-            }
-            let base = e.path();
-            let is_wifi = base.join("wireless").exists();
-            let dev_type = read_trim(&base.join("type").to_string_lossy());
-            if !is_wifi && dev_type != "1" {
-                continue;
-            }
-            let kind = if is_wifi { "Wi-Fi" } else { "LAN" };
-            let state = if read_trim(&base.join("operstate").to_string_lossy()) == "up" {
-                "Connected"
-            } else {
-                "Idle"
-            };
-            let driver = std::fs::read_to_string(base.join("device/uevent"))
-                .ok()
-                .and_then(|u| {
-                    u.lines()
-                        .find_map(|l| l.strip_prefix("DRIVER="))
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_default();
-            if driver.is_empty() {
-                nets.push(format!("{}: {} [{}]", kind, ifname, state));
-            } else {
-                nets.push(format!("{}: {} ({}) [{}]", kind, ifname, driver, state));
-            }
-        }
-    }
-    hw.network_adapters = dedupe_clean_list(nets);
-
-    // Bluetooth
-    let mut bt = Vec::new();
-    if let Ok(entries) = std::fs::read_dir("/sys/class/bluetooth") {
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if !name.contains(':') {
-                bt.push(format!("Bluetooth Adapter ({})", name));
-            }
-        }
-    }
-    if let Ok(out) = Command::new("bluetoothctl")
-        .args(["devices", "Connected"])
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some(rest) = line.strip_prefix("Device ") {
-                    if let Some((_, dev_name)) = rest.split_once(' ') {
-                        bt.push(dev_name.trim().to_string());
-                    }
-                }
-            }
-        }
-    }
-    hw.bluetooth_devices = dedupe_clean_list(bt);
-
-    // Audio / Mic
-    let mut aud = Vec::new();
-    if let Ok(cards) = std::fs::read_to_string("/proc/asound/cards") {
-        for line in cards.lines() {
-            let t = line.trim();
-            if t.starts_with(|c: char| c.is_ascii_digit()) {
-                if let Some((_, desc)) = t.split_once("]: ") {
-                    aud.push(desc.trim().to_string());
-                }
-            }
-        }
-    }
-    hw.audio_devices = dedupe_clean_list(aud);
-
-    // USB Peripherals, Mice & Keyboards
-    let mut periph = Vec::new();
-    if let Ok(out) = Command::new("lsusb").output() {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let lower = line.to_ascii_lowercase();
-                if lower.contains("root hub") || lower.contains("linux foundation") {
-                    continue;
-                }
-                if let Some(idx) = line.find("ID ") {
-                    let after = &line[idx + 3..];
-                    if let Some((_, name)) = after.split_once(' ') {
-                        periph.push(name.trim().to_string());
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir("/sys/class/input") {
-        for e in entries.flatten() {
-            let name_path = e.path().join("device/name");
-            if let Ok(n) = std::fs::read_to_string(name_path) {
-                let t = n.trim();
-                let tl = t.to_ascii_lowercase();
-                if t.is_empty()
-                    || tl.contains("power button")
-                    || tl.contains("sleep button")
-                    || tl.contains("video bus")
-                    || tl.contains("pc speaker")
-                    || tl.contains("hda ")
-                {
-                    continue;
-                }
-                if tl.contains("mouse")
-                    || tl.contains("keyboard")
-                    || tl.contains("trackpad")
-                    || tl.contains("touchpad")
-                {
-                    periph.push(t.to_string());
-                }
-            }
-        }
-    }
-    hw.usb_peripherals = dedupe_clean_list(periph);
-    hw
-}
-
-#[cfg(target_os = "macos")]
-fn fetch_platform_hw_details(ram_gb: f32) -> PlatformHwDetails {
-    let mut hw = PlatformHwDetails::default();
-    let out = match Command::new("system_profiler")
-        .args([
-            "SPHardwareDataType",
-            "SPMemoryDataType",
-            "SPNVMeDataType",
-            "SPSerialATADataType",
-            "SPDisplaysDataType",
-            "SPAudioDataType",
-            "SPAirPortDataType",
-            "SPEthernetDataType",
-            "SPBluetoothDataType",
-            "SPUSBDataType",
-            "-json",
-        ])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return hw,
-    };
-
-    let v: serde_json::Value = match serde_json::from_slice(&out.stdout) {
-        Ok(val) => val,
-        Err(_) => return hw,
-    };
-
-    if let Some(first) = v
-        .get("SPHardwareDataType")
-        .and_then(|x| x.as_array())
-        .and_then(|a| a.first())
-    {
-        let mname = first
-            .get("machine_name")
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
-        let mmodel = first
-            .get("machine_model")
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
-        hw.motherboard = format!("{} ({})", mname, mmodel)
-            .trim()
-            .trim_end_matches("()")
-            .trim()
-            .to_string();
-        if mname.to_ascii_lowercase().contains("book")
-            || mmodel.to_ascii_lowercase().contains("book")
-        {
-            hw.is_laptop_override = Some(true);
-        }
-    }
-
-    // RAM / Unified Memory
-    let mut ram_sticks = Vec::new();
-    let mut unified_desc = String::new();
-    if let Some(arr) = v.get("SPMemoryDataType").and_then(|x| x.as_array()) {
-        for item in arr {
-            if let Some(dimms) = item.get("_items").and_then(|x| x.as_array()) {
-                for d in dimms {
-                    let size_s = d.get("dimm_size").and_then(|x| x.as_str()).unwrap_or("");
-                    let gb: f32 = size_s
-                        .split_whitespace()
-                        .next()
-                        .and_then(|n| n.parse().ok())
-                        .unwrap_or(0.0);
-                    if gb <= 0.0 {
-                        continue;
-                    }
-                    let gen = d
-                        .get("dimm_type")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let spd_s = d.get("dimm_speed").and_then(|x| x.as_str()).unwrap_or("");
-                    let mhz: u32 = spd_s
-                        .split_whitespace()
-                        .next()
-                        .and_then(|n| n.parse().ok())
-                        .unwrap_or(0);
-                    let mfg = d
-                        .get("dimm_manufacturer")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    ram_sticks.push((gb, gen, mhz, mfg));
-                }
-            } else if let Some(d_type) = item.get("dimm_type").and_then(|x| x.as_str()) {
-                let mfg = item
-                    .get("dimm_manufacturer")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("");
-                unified_desc = format!("{:.1} GB ({} {})", ram_gb, mfg, d_type)
-                    .trim()
-                    .to_string();
-            }
-        }
-    }
-    hw.ram_details = if !ram_sticks.is_empty() {
-        format_ram_sticks_summary(ram_gb, &ram_sticks)
-    } else if !unified_desc.is_empty() {
-        unified_desc
-    } else {
-        format!("{:.1} GB", ram_gb)
-    };
-
-    // Physical Storage Drives (NVMe + SATA)
-    let mut drives = Vec::new();
-    for (section_key, bus_lbl) in [("SPNVMeDataType", "NVMe"), ("SPSerialATADataType", "SATA")] {
-        if let Some(controllers) = v.get(section_key).and_then(|x| x.as_array()) {
-            for ctrl in controllers {
-                if let Some(items) = ctrl.get("_items").and_then(|x| x.as_array()) {
-                    for d in items {
-                        let name = d
-                            .get("device_model")
-                            .or_else(|| d.get("_name"))
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .trim();
-                        if name.is_empty() {
-                            continue;
-                        }
-                        let size = d.get("size").and_then(|x| x.as_str()).unwrap_or("");
-                        if size.is_empty() {
-                            drives.push(format!("{} ({})", name, bus_lbl));
-                        } else {
-                            drives.push(format!("{} ({}, {})", name, bus_lbl, size));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    hw.storage_drives = dedupe_clean_list(drives);
-
-    // GPUs & Monitors
-    if let Some(arr) = v.get("SPDisplaysDataType").and_then(|d| d.as_array()) {
-        let mut gpus = Vec::new();
-        let mut mons = Vec::new();
-        for card in arr {
-            if let Some(m) = card.get("sppci_model").and_then(|x| x.as_str()) {
-                gpus.push(m.to_string());
-            }
-            if let Some(vram_s) = card
-                .get("_spdisplays_vram")
-                .or_else(|| card.get("spdisplays_vram"))
-                .and_then(|x| x.as_str())
-            {
-                if let Some(num) = vram_s
-                    .split_whitespace()
-                    .next()
-                    .and_then(|n| n.parse::<f32>().ok())
-                {
-                    let gb = if vram_s.contains("MB") {
-                        num / 1024.0
-                    } else {
-                        num
-                    };
-                    hw.gpu_vram_gb = hw.gpu_vram_gb.max(gb);
-                }
-            }
-            if let Some(ndrvs) = card.get("spdisplays_ndrvs").and_then(|d| d.as_array()) {
-                for d in ndrvs {
-                    if let Some(n) = d.get("_name").and_then(|x| x.as_str()) {
-                        mons.push(n.to_string());
-                    }
-                }
-            }
-        }
-        hw.gpu_name = dedupe_clean_list(gpus).join(" + ");
-        hw.monitors = dedupe_clean_list(mons);
-    }
-
-    // Network (Wi-Fi & Ethernet LAN)
-    let mut nets = Vec::new();
-    if let Some(arr) = v.get("SPAirPortDataType").and_then(|x| x.as_array()) {
-        for item in arr {
-            if let Some(ifaces) = item
-                .get("spairport_airport_interfaces")
-                .and_then(|x| x.as_array())
-            {
-                for iface in ifaces {
-                    let name = iface.get("_name").and_then(|x| x.as_str()).unwrap_or("en0");
-                    let card_t = iface
-                        .get("spairport_wireless_card_type")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("Wi-Fi");
-                    nets.push(format!("Wi-Fi: {} ({})", card_t, name));
-                }
-            }
-        }
-    }
-    if let Some(arr) = v.get("SPEthernetDataType").and_then(|x| x.as_array()) {
-        for item in arr {
-            if let Some(cards) = item.get("ethernet_cards").and_then(|x| x.as_array()) {
-                for c in cards {
-                    let name = c
-                        .get("spethernet_device-name")
-                        .or_else(|| c.get("_name"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("Ethernet");
-                    nets.push(format!("LAN: {}", name));
-                }
-            } else if let Some(name) = item.get("_name").and_then(|x| x.as_str()) {
-                nets.push(format!("LAN: {}", name));
-            }
-        }
-    }
-    hw.network_adapters = dedupe_clean_list(nets);
-
-    // Bluetooth
-    let mut bt = Vec::new();
-    if let Some(arr) = v.get("SPBluetoothDataType").and_then(|x| x.as_array()) {
-        for item in arr {
-            if let Some(chip) = item
-                .get("controller_properties")
-                .and_then(|c| c.get("controller_chipset"))
-                .and_then(|x| x.as_str())
-            {
-                bt.push(chip.to_string());
-            }
-            if let Some(devs) = item.get("device_connected").and_then(|x| x.as_array()) {
-                for dev in devs {
-                    if let Some(obj) = dev.as_object() {
-                        for k in obj.keys() {
-                            bt.push(k.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    hw.bluetooth_devices = dedupe_clean_list(bt);
-
-    // Audio / Mic
-    let mut aud = Vec::new();
-    if let Some(arr) = v.get("SPAudioDataType").and_then(|x| x.as_array()) {
-        for item in arr {
-            if let Some(devs) = item.get("_items").and_then(|x| x.as_array()) {
-                for d in devs {
-                    if let Some(n) = d.get("_name").and_then(|x| x.as_str()) {
-                        aud.push(n.to_string());
-                    }
-                }
-            }
-        }
-    }
-    hw.audio_devices = dedupe_clean_list(aud);
-
-    // USB Peripherals (recursive walk through nested hubs)
-    let mut usb = Vec::new();
-    fn walk_mac_usb(val: &serde_json::Value, out: &mut Vec<String>) {
-        if let Some(arr) = val.as_array() {
-            for item in arr {
-                walk_mac_usb(item, out);
-            }
-            return;
-        }
-        if let Some(name) = val.get("_name").and_then(|x| x.as_str()) {
-            let nl = name.to_ascii_lowercase();
-            if !nl.contains("bus") && !nl.contains("root hub") && nl != "hub" {
-                out.push(name.to_string());
-            }
-        }
-        if let Some(children) = val.get("_items") {
-            walk_mac_usb(children, out);
-        }
-    }
-    if let Some(arr) = v.get("SPUSBDataType") {
-        walk_mac_usb(arr, &mut usb);
-    }
-    hw.usb_peripherals = dedupe_clean_list(usb);
-    hw
-}
-
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn fetch_platform_hw_details(ram_gb: f32) -> PlatformHwDetails {
-    PlatformHwDetails {
-        ram_details: format!("{:.1} GB", ram_gb),
-        ..Default::default()
-    }
-}
-
 pub fn trigger_spec_fetch_locked(s: &mut SharedState, state: Arc<Mutex<SharedState>>) {
     if s.watt_calc.spec_fetch_in_progress {
         return;
@@ -7034,10 +6035,9 @@ pub fn trigger_spec_fetch_locked(s: &mut SharedState, state: Arc<Mutex<SharedSta
             Err(_) => "Unknown".to_string(),
         };
 
-        let mut hw = fetch_platform_hw_details(ram_gb);
-        classify_rgb_and_cooling_peripherals(&mut hw.usb_peripherals, &mut hw.cabinet_cooling);
+        let hw = hardware::find(ram_gb);
         let is_laptop = hw
-            .is_laptop_override
+            .is_laptop
             .unwrap_or_else(|| get_battery_status().has_battery);
         let ram_details = if hw.ram_details.is_empty() {
             format!("{:.1} GB", ram_gb)
@@ -7047,11 +6047,11 @@ pub fn trigger_spec_fetch_locked(s: &mut SharedState, state: Arc<Mutex<SharedSta
 
         let detected_rgb_ctrl = !hw.cabinet_cooling.is_empty();
 
-        let specs = DetectedSystemSpecs {
+        let mut specs = DetectedSystemSpecs {
             fetched: true,
-            os_name,
+            os_name: clean_text(&os_name),
             motherboard: hw.motherboard,
-            cpu_brand,
+            cpu_brand: clean_text(&cpu_brand),
             cpu_cores,
             cpu_logical_threads,
             ram_gb,
@@ -7073,6 +6073,7 @@ pub fn trigger_spec_fetch_locked(s: &mut SharedState, state: Arc<Mutex<SharedSta
 
         let mut s = state.lock().unwrap();
         s.watt_calc.spec_fetch_in_progress = false;
+        let missing = specs.complete_with(&s.detected_specs);
         if detected_rgb_ctrl {
             s.watt_calc.has_rgb_strips_or_hub = true;
             if s.watt_calc.argb_fan_count == 0 && !specs.is_laptop {
@@ -7111,6 +6112,9 @@ pub fn trigger_spec_fetch_locked(s: &mut SharedState, state: Arc<Mutex<SharedSta
             }
         }
         if specs.is_laptop {
+            let only_built_in = specs.monitors.iter().all(|m| m.starts_with("Built-in"));
+            s.watt_calc
+                .use_laptop_values(specs.gpu_vram_gb > 0.0, only_built_in);
             s.watt_calc.smps_model_note = "Laptop Power Brick".to_string();
             s.watt_calc.psu_efficiency_pct = 88.0;
             s.watt_calc.case_fan_count = 0;
@@ -7118,14 +6122,15 @@ pub fn trigger_spec_fetch_locked(s: &mut SharedState, state: Arc<Mutex<SharedSta
             s.watt_calc.cooler_type = "Laptop Internal Cooling".to_string();
         }
         s.detected_specs = specs;
-        let prompt = build_ai_watt_prompt(
-            &s.detected_specs,
-            &s.watt_calc,
-            &s.config.currency_symbol,
-            s.config.electricity_rate_kwh,
-        );
-        s.watt_calc.generated_prompt = prompt;
-        s.set_toast("Detailed hardware specs, drives, RAM, network & peripherals fetched.");
+        s.write_watt_prompt();
+        if missing.is_empty() {
+            s.set_toast("Your hardware was found. Check it, then copy the prompt.");
+        } else {
+            s.set_toast(format!(
+                "Not found: {}. Scan again, or add it with + Add.",
+                missing.join(", ")
+            ));
+        }
     });
 }
 
@@ -7209,121 +6214,45 @@ if ($item -and $item.PSChildName -match '^\{[0-9A-Fa-f-]+\}$') { Write-Output $i
     }
 }
 
+/// Copies text so that other programs get all of it.
 pub fn copy_text_reliable(ctx: &egui::Context, text: &str) {
-    ctx.copy_text(text.to_string());
-    let owned = text.to_string();
+    let text = clean_text(text);
+    ctx.copy_text(text.clone());
+    // Another program can hold the clipboard of Windows for a moment. Then it is tried again.
+    #[cfg(windows)]
     std::thread::spawn(move || {
-        use std::io::Write as _;
-        #[cfg(windows)]
-        {
-            if let Ok(mut child) = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
-                ])
-                .stdin(std::process::Stdio::piped())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(owned.as_bytes());
-                }
-                let _ = child.wait();
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(mut child) = Command::new("pbcopy")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(owned.as_bytes());
-                }
-                let _ = child.wait();
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let mut copied = false;
-            if let Ok(mut child) = Command::new("xclip")
-                .args(["-selection", "clipboard"])
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(owned.as_bytes());
-                }
-                if let Ok(st) = child.wait() {
-                    copied = st.success();
-                }
-            }
-            if !copied {
-                if let Ok(mut child) = Command::new("wl-copy")
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(owned.as_bytes());
-                    }
-                    let _ = child.wait();
-                }
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(150));
+            let Ok(mut board) = arboard::Clipboard::new() else {
+                continue;
+            };
+            if board.get_text().is_ok_and(|now| now == text) || board.set_text(&text).is_ok() {
+                return;
             }
         }
     });
 }
 
 pub fn read_os_clipboard() -> Option<String> {
-    #[cfg(windows)]
-    {
-        if let Ok(out) = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).to_string();
-                if !s.trim().is_empty() {
-                    return Some(s);
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = Command::new("pbpaste").output() {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).to_string();
-                if !s.trim().is_empty() {
-                    return Some(s);
-                }
-            }
-        }
-    }
+    let filled = |text: String| (!text.trim().is_empty()).then(|| clean_text(&text));
+    let text = arboard::Clipboard::new()
+        .and_then(|mut board| board.get_text())
+        .ok()
+        .and_then(filled);
+    // Some Linux desktops only answer their own tools
     #[cfg(target_os = "linux")]
-    {
-        for (bin, args) in [
-            ("xclip", vec!["-selection", "clipboard", "-o"]),
+    let text = text.or_else(|| {
+        [
             ("wl-paste", vec![]),
-        ] {
-            if let Ok(out) = Command::new(bin).args(&args).output() {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout).to_string();
-                    if !s.trim().is_empty() {
-                        return Some(s);
-                    }
-                }
-            }
-        }
-    }
-    None
+            ("xclip", vec!["-selection", "clipboard", "-o"]),
+        ]
+        .into_iter()
+        .find_map(|(tool, args)| {
+            let out = Command::new(tool).args(args).output().ok()?;
+            filled(String::from_utf8_lossy(&out.stdout).to_string())
+        })
+    });
+    text
 }
 
 // ----------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 [package]
 name = "agent-power-guard"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2021"
 rust-version = "1.95"
 description = "Native Windows, Linux & macOS watchdog that sleeps the PC only when you AND your coding agents are idle"
@@ -11,7 +11,8 @@ path = "src/app.rs"
 
 [dependencies]
 # GUI: glow (OpenGL) backend only - no heavy wgpu / DirectX 12 memory overhead
-eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+arboard = { version = "3.7", default-features = false }
 # System sampling: CPU, processes, per-volume disk I/O, network
 sysinfo = { version = "0.40.1", default-features = false, features = ["system", "disk", "network"] }
 serde = { version = "1", features = ["derive"] }
