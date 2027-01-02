@@ -22,7 +22,14 @@ Every page of Agent Power Guard, from top to bottom of the sidebar. For an overv
   | Night | 1 minute | 1 minute |
   | Away | | 30 seconds |
 
+- **Plug or battery** is shown at the top, at the bottom left on every page, and as a small sign on the tray icon. Point at it to read more. If it shows a battery although the charger is in, check the cable and the socket: the charger gives no power.
 - **Performance** shows the last 5 minutes. From the dashed line on, it counts as busy. The graphics card is only shown and never keeps the PC awake.
+
+### Worth checking
+
+![Worth checking](assets/screenshots/checkup.png)
+
+If a setting will surprise you, for example sleep after only one minute on battery, the dashboard says so. Click the button to put it right, or the cross if you want it that way. Smaller suggestions wait under **When to sleep**.
 
 ### Restart USB
 
@@ -91,6 +98,8 @@ Everything your PC did, on a timeline. Choose **Hour**, **Day**, **7 days**, **M
 
 ![Step by step](assets/screenshots/history-steps.png)
 
+**Copy as table** copies what you are looking at, for a spreadsheet or a chat. **Copy as JSON** is for programs.
+
 Names and times are stored only on your PC. The details stay for 31 days, the timeline for up to 400 days. You choose how long at the bottom, and you can delete it there.
 
 ## Savings
@@ -103,17 +112,19 @@ Electricity, money and CO₂ from the hours in which the screen was off or the P
 
 ![When to sleep](assets/screenshots/timing.png)
 
+- **Right now** shows whether the PC is plugged in, which times apply at this moment and why. Suggestions appear below it.
 - **Your own times** for the screen, for sleep and for the warning before it.
 - **Sleep as soon as an agent is done**, without waiting the full time again.
-- **At night** and **on battery:** shorter times when you want them. With an almost empty battery the PC sleeps even while something is running, so that nothing is lost.
+- **At night** and **on battery:** shorter times when you want them. With an almost empty battery the PC sleeps even while something is running, so that nothing is lost. Not while you are using it.
 - **Wake the PC at a set time** for a backup or a nightly build.
-- **Try it: 15 seconds** lets you see it work right away.
+- **Try it: 15 seconds** lets you see it work right away, one time. Your own times come back by themselves.
+- **Reset to default** puts the whole page back. The small arrow next to a changed value puts back only that one.
 
 ## What keeps it awake
 
 ![What keeps it awake](assets/screenshots/rules.png)
 
-Each rule can be switched off, and each limit moved: jobs and agents, your own programs, downloads, the processor, disk and network of the whole PC, calls, films and music.
+Each rule can be switched off, and each limit moved: jobs and agents, your own programs, downloads, the processor, disk and network of the whole PC, calls, films and music. **Reset to default** brings all of it back.
 
 ## Ignored programs
 
@@ -161,4 +172,9 @@ Takes 2 or 5 minutes and really tries it: a quiet PC, a job, the end of the job,
 
 ## App and updates
 
+![App and updates](assets/screenshots/app.png)
+
 Start with the system, dark or light colours, updates, and **Uninstall**, which also puts your system settings back.
+
+- **Start fresh** puts all times and rules back to their default. Your ignored programs, connected tools, notifications and history stay.
+- **Copy a report** copies your settings and the last 24 hours, for someone who helps you. It contains the names of programs, but no keys and no addresses. Nothing is sent.

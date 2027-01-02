@@ -87,10 +87,14 @@ cargo install --git https://github.com/Subham-Maity/agent-power-guard
 
 **It says that a program keeps the screen on.** Close open video pages first. Without administrator rights Windows does not say which program it is. Start the app once as administrator to see the name.
 
-**The PC sleeps too early.** Connect your coding tool, or add the program to **Also watch these** under **What keeps it awake**.
+**A laptop sleeps too early.** On battery another time can apply. The dashboard shows a battery and names the time. Change it under **When to sleep**, or click **Reset to default** there.
+
+**The screen goes dark before the time you set.** Another program or the maker of your laptop may switch it off. **History** says when it was not this app.
+
+**The PC sleeps during a job.** Connect your coding tool, or add the program to **Also watch these** under **What keeps it awake**.
 
 **A laptop sleeps when the lid is closed.** Windows decides that by itself. Change it under **Control Panel → Power Options → Choose what closing the lid does**.
 
 **The virus scanner complains.** The app puts the PC to sleep, starts with the system and looks at running programs. That is normal for a power tool, but some scanners find it suspicious. The code is open, and the files are built by GitHub. You can add the install folder to the exceptions of your scanner.
 
-**Still stuck?** Run the **Self-test** and [open an issue](https://github.com/Subham-Maity/agent-power-guard/issues) with its report.
+**Still stuck?** Click **Copy a report** under **App and updates**, or run the **Self-test** and [open an issue](https://github.com/Subham-Maity/agent-power-guard/issues) with its report.

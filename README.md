@@ -107,9 +107,20 @@ Want to see it before you trust it? Click **Try it: 15 seconds** under **When to
 ### Gives you control
 
 - **Three modes:** Automatic, Always on (for as long as you like or for some hours) and Off.
-- **Four profiles:** Balanced, Work, Night and Away, or your own times. Shorter times at night and on battery.
+- **Four profiles:** Balanced, Work, Night and Away, or your own times. Shorter times at night and on battery, if you like.
+- **Plug or battery at a glance:** on every page and as a small sign on the tray icon, with the time that applies right now.
 - **Ignored programs:** a live wallpaper never keeps the PC awake again. The app finds candidates in its own history.
 - **Wake up at a set time** for a nightly job, and sleep again afterwards.
+
+### Looks after its own settings
+
+- **Worth checking:** the app tells you when a setting will surprise you, and one click puts it right.
+- **Reset to default** for one value, one page or everything. Your ignored programs, connected tools and history stay.
+- **Copy a report** and send it to a friend who helps you. It has no keys and no addresses.
+
+<div align="center">
+<img src="assets/screenshots/checkup.png" alt="Dashboard of a laptop on battery: a short sleep time is pointed out, with a button to change it" width="760" />
+</div>
 
 ### Shows what your PC is really doing
 
@@ -220,6 +231,12 @@ There is no telemetry. It only talks to the message services you set up, to GitH
 <summary><strong>My RGB lights, mouse or headset hang after sleep. What can I do?</strong></summary>
 
 Click **Restart USB** on the dashboard. It unplugs and plugs in the devices by software. For lights, open your lighting program afterwards and click **Apply** once.
+</details>
+
+<details>
+<summary><strong>My laptop sleeps too soon. What can I do?</strong></summary>
+
+Look at the sign at the bottom left: a plug or a battery. On battery another time can apply, and the dashboard names it. Change it under **When to sleep**, or click **Reset to default** there.
 </details>
 
 <details>
