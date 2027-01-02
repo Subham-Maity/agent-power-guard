@@ -108,6 +108,10 @@ Names and times are stored only on your PC. The details stay for 31 days, the ti
 
 Electricity, money and CO₂ from the hours in which the screen was off or the PC slept. Enter your price and your watts, or click **Work out my PC's watts**: it reads the parts of your PC and prepares a question that you can paste into any AI chat.
 
+![The watt calculator](assets/screenshots/watts.png)
+
+Click **Copy Prompt**, paste it into the chat, copy the answer and click **Paste Clipboard**, then **Apply AI Response**. If a part was not found, the app says which one. Add it with **+ Add**, and the prompt follows.
+
 ## When to sleep
 
 ![When to sleep](assets/screenshots/timing.png)

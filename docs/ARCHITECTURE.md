@@ -71,6 +71,7 @@ Signals that can go wrong end by themselves:
 │   ├── display.rs             is the screen on, turning it off, the system's screen timer
 │   ├── diag.rs                self-test
 │   ├── watt_calc.rs           watts and currencies
+│   ├── hardware.rs            finds the parts of the PC, the scans for Windows are in hardware/
 │   ├── qr.rs                  QR codes
 │   └── ui/                    the window: one file per page
 ├── assets/
