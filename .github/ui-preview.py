@@ -171,6 +171,15 @@ HISTORY_CLICKS = [
 ]
 
 
+CLICKS = {
+    "checkup": ([(1008, 383)], {"battery_idle_threshold_secs": 180}),
+    "checkup-timing": (
+        [(878, 35), (878, 35)],
+        {"battery_idle_threshold_secs": 180, "idle_threshold_secs": 180, "monitor_timeout_mins": 2, "active_mode": "Balanced"},
+    ),
+}
+
+
 def ask(folder, port, path):
     key = (folder / "api_token.txt").read_text().strip()
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"X-APG-Token": key})
@@ -181,12 +190,12 @@ def ask(folder, port, path):
 
 def shoot(job):
     """Every picture gets its own screen, settings folder and port, so that they can run together."""
-    number, (name, page, config, secs) = job
+    number, (name, page, config, secs, power) = job
     home = pathlib.Path(tempfile.mkdtemp())
     folder = home / "agent-power-guard"
     shutil.copytree(DATA, folder)
-    (folder / "config.json").write_text(json.dumps(config | {"web_server_port": 50000 + number}))
-    env = os.environ | {"XDG_CONFIG_HOME": str(home), "DISPLAY": f":{50 + number}", "APG_USB_FOLDER": str(USB)}
+    (folder / "config.json").write_text(json.dumps({"run_at_startup": True} | config | {"web_server_port": 50000 + number}))
+    env = os.environ | {"XDG_CONFIG_HOME": str(home), "DISPLAY": f":{50 + number}", "APG_USB_FOLDER": str(USB), "APG_POWER": power}
     tall = 3700 if page == "dashboard" else 2300 if page == "history" else 1900
     screen = subprocess.Popen(["Xvfb", env["DISPLAY"], "-screen", "0", f"1120x{tall}x24"], stderr=subprocess.DEVNULL)
     time.sleep(1)
@@ -211,7 +220,7 @@ def shoot(job):
         subprocess.run(["xdotool", "search", "--name", "Power Guard", "windowsize", "1120", str(tall)], check=False, env=env)
         time.sleep(3)
         subprocess.run([*picture, str(OUT / f"{name}-full.png")], check=False, env=env)
-        if page == "dashboard":
+        if page == "dashboard" and name != "checkup":
             # The insights of a week, with one program opened
             click = lambda x, y: subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "1"], check=False, env=env)
             # A reason more or less above moves the buttons by one row
@@ -243,6 +252,17 @@ def shoot(job):
                 "--window-size=500,1000", "--virtual-time-budget=6000", f"--screenshot={OUT / 'phone.png'}",
                 f"http://127.0.0.1:{50000 + number}/#t={key}",
             ], check=False, env=env, timeout=60)
+        if name in CLICKS:
+            # The buttons really change the settings
+            places, wanted = CLICKS[name]
+            for x, y in places:
+                subprocess.run(["xdotool", "mousemove", str(x), str(y), "click", "1"], check=False, env=env)
+                time.sleep(2)
+            subprocess.run([*picture, str(OUT / f"{name}-clicked.png")], check=False, env=env)
+            now = json.loads((folder / "config.json").read_text())
+            wrong = {key: now[key] for key, value in wanted.items() if now[key] != value}
+            if wrong:
+                return f"{name}: still {wrong}"
         ended = app.poll()
         app.kill()
         app.wait()
@@ -315,9 +335,18 @@ def fade():
 
 extra = {"ignored_apps": ["wallpaper64"], "advisor": "claude_code"}
 pages = ["dashboard", "history", "savings", "timing", "rules", "ignored", "tools", "remote", "alerts", "selftest", "app"]
-jobs = [(p, p, {"dark_mode": True} | (extra if p == "ignored" else {}), 30 if p == "dashboard" else 12) for p in pages]
-jobs += [(p + "-light", p, {"dark_mode": False}, 12) for p in ["dashboard", "history", "rules"]]
-with ThreadPoolExecutor(5) as pool:
+jobs = [
+    (p, p, {"dark_mode": True} | (extra if p == "ignored" else {}), 30 if p == "dashboard" else 12, "battery 64" if p == "timing" else "plug 82")
+    for p in pages
+]
+jobs += [(p + "-light", p, {"dark_mode": False}, 12, "battery 30") for p in ["dashboard", "history", "rules"]]
+# Settings that need a second look
+short = {"settings_version": 1, "battery_idle_threshold_secs": 60, "run_at_startup": False}
+jobs += [
+    ("checkup", "dashboard", short, 12, "battery 64"),
+    ("checkup-timing", "timing", short | {"active_mode": "Custom", "idle_threshold_secs": 90, "monitor_timeout_mins": 5}, 12, "battery 64"),
+]
+with ThreadPoolExecutor(6) as pool:
     sound = pool.submit(fade)
     problems = [p for p in [*pool.map(shoot, enumerate(jobs)), sound.result()] if p]
 print("\n".join(problems) or "All pages opened.")
