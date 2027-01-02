@@ -132,7 +132,7 @@ impl Default for EvalConfig {
             quiet_hours_mode_id: 1,
             sleep_after_lease: false,
             battery_profile_enabled: true,
-            battery_idle_threshold_secs: 60,
+            battery_idle_threshold_secs: 180,
             battery_agent_cpu_threshold: 1.0,
             low_battery_auto_sleep_enabled: true,
             low_battery_percent_threshold: 15,
@@ -314,6 +314,41 @@ pub struct EvaluationState {
     pub blocker_first_seen: HashMap<String, u64>,
 }
 
+/// Which setting decides how long to wait before sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LimitFrom {
+    #[default]
+    Profile,
+    QuietHours,
+    Battery,
+    FullScreen,
+    Unattended,
+    Trial,
+}
+
+impl LimitFrom {
+    /// Empty for the normal case.
+    pub fn text(self) -> &'static str {
+        match self {
+            LimitFrom::Profile => "",
+            LimitFrom::QuietHours => "shorter at night",
+            LimitFrom::Battery => "shorter on battery",
+            LimitFrom::FullScreen => "longer in full screen",
+            LimitFrom::Unattended => "after waking up by itself",
+            LimitFrom::Trial => "trying it out",
+        }
+    }
+}
+
+/// The system counts the time asleep as time without a touch. For someone who has just woken the
+/// PC up, for example with the power button, that time begins when it woke up.
+pub fn idle_since_wake(idle_secs: u32, woken_by_someone_at: Option<u64>, now: u64) -> u32 {
+    match woken_by_someone_at {
+        Some(at) => idle_secs.min(now.saturating_sub(at).min(u32::MAX as u64) as u32),
+        None => idle_secs,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Seen {
     pub who: String,
@@ -376,6 +411,7 @@ pub struct Decision {
     pub blocker_banner_text: String,
     pub countdown_secs: u32,
     pub countdown_max: u32,
+    pub limit_from: LimitFrom,
     pub trigger_sleep: bool,
     /// For the timeline: why it sleeps now
     pub sleep_because: &'static str,
@@ -456,6 +492,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
 
     // Dynamic effective thresholds (Quiet Hours + Laptop Battery)
     let mut effective_idle_threshold = config.idle_threshold_secs;
+    let mut limit_from = LimitFrom::Profile;
     let mut effective_agent_cpu_threshold = config.agent_cpu_threshold;
 
     if config.in_quiet_hours {
@@ -472,7 +509,14 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         }
     }
 
+    if effective_idle_threshold < config.idle_threshold_secs {
+        limit_from = LimitFrom::QuietHours;
+    }
+
     if metrics.on_battery && config.battery_profile_enabled {
+        if config.battery_idle_threshold_secs < effective_idle_threshold {
+            limit_from = LimitFrom::Battery;
+        }
         effective_idle_threshold = effective_idle_threshold.min(config.battery_idle_threshold_secs);
         effective_agent_cpu_threshold =
             effective_agent_cpu_threshold.min(config.battery_agent_cpu_threshold);
@@ -484,6 +528,9 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         && config.idle_threshold_secs >= 60
         && !config.in_quiet_hours;
     if full_screen_in_use {
+        if effective_idle_threshold < FULL_SCREEN_SECS {
+            limit_from = LimitFrom::FullScreen;
+        }
         effective_idle_threshold = effective_idle_threshold.max(FULL_SCREEN_SECS);
     }
 
@@ -530,6 +577,8 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         // The time asleep was no time to answer.
         state.fade_since = None;
         state.job_since_epoch = None;
+        // It counts from the beginning, even if another time applies now than before the sleep.
+        state.last_countdown_max = 0;
     }
     let elapsed = if woke_from_sleep_reset || prev_wall == 0 {
         1
@@ -548,6 +597,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     }
 
     let countdown_max = if state.unattended_wake_active {
+        limit_from = LimitFrom::Unattended;
         config
             .unattended_wake_secs
             .max(15)
@@ -559,16 +609,19 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     // Any input since the last tick starts the countdown again.
     let fresh_input = metrics.idle_secs < state.last_idle_secs || metrics.idle_secs < 2;
     state.last_idle_secs = metrics.idle_secs;
-    if fresh_input && config.cond1_idle_enabled && !state.unattended_wake_active {
-        state.countdown_secs = countdown_max;
-        state.sleep_when_free = false;
-    }
     if state.last_countdown_max > 0 && countdown_max != state.last_countdown_max {
-        // The profile changed: keep the time that already passed.
+        // The profile changed: keep the time that already passed. But pulling the plug must not
+        // send the PC to sleep without a warning.
         let passed = state
             .last_countdown_max
             .saturating_sub(state.countdown_secs);
-        state.countdown_secs = countdown_max.saturating_sub(passed);
+        state.countdown_secs = countdown_max
+            .saturating_sub(passed)
+            .max(config.grace_period_secs.min(countdown_max));
+    }
+    if fresh_input && config.cond1_idle_enabled && !state.unattended_wake_active {
+        state.countdown_secs = countdown_max;
+        state.sleep_when_free = false;
     }
     state.last_countdown_max = countdown_max;
     state.countdown_secs = state.countdown_secs.min(countdown_max);
@@ -1742,9 +1795,10 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
     let hold_display_on = mode == OperationalMode::BestPerformance
         || (mode == OperationalMode::SmartGuard && (someone_watches || video_on_screen));
 
-    // Critical Low Battery Override
+    // Critical Low Battery Override. Whoever is at the PC gets the warning of the system, and
+    // must be able to wake it up and save something.
     let mut critical_battery_sleep = false;
-    if metrics.on_battery && config.low_battery_auto_sleep_enabled {
+    if metrics.on_battery && config.low_battery_auto_sleep_enabled && !is_human_active {
         if let Some(pct) = metrics.battery_pct {
             if pct <= config.low_battery_percent_threshold {
                 critical_battery_sleep = true;
@@ -1869,6 +1923,7 @@ pub fn evaluate(config: &EvalConfig, metrics: &Metrics, state: &mut EvaluationSt
         blocker_banner_text,
         countdown_secs: state.countdown_secs,
         countdown_max,
+        limit_from,
         trigger_sleep,
         sleep_because,
         trigger_grace_banner,
@@ -2187,6 +2242,73 @@ mod tests {
             "T14 must use short 120s unattended timer"
         );
         assert_eq!(d.countdown_secs, 119);
+    }
+
+    /// From a real laptop: put to sleep by hand with 3 minutes set. On waking up 1 minute applied,
+    /// the time asleep counted as "not touched", and the PC slept again in the same second.
+    #[test]
+    fn another_limit_after_waking_up_starts_from_the_beginning() {
+        let mut cfg = base_config();
+        cfg.idle_threshold_secs = 180;
+        cfg.battery_idle_threshold_secs = 60;
+        let mut st = fresh_state(&cfg, 1000);
+        let mut m = passing_metrics(1000);
+        m.idle_secs = 1;
+        evaluate(&cfg, &m, &mut st);
+
+        let mut m = passing_metrics(1063);
+        m.on_battery = true;
+        m.idle_secs = 63;
+        m.wake_classification = Some(WakeClassification::UserInput);
+        let d = evaluate(&cfg, &m, &mut st);
+        assert!(!d.trigger_sleep);
+        assert_eq!((d.countdown_max, d.countdown_secs), (60, 59));
+        assert_eq!(d.limit_from, LimitFrom::Battery);
+    }
+
+    #[test]
+    fn pulling_the_plug_leaves_time_to_react() {
+        let mut cfg = base_config();
+        cfg.idle_threshold_secs = 180;
+        cfg.battery_idle_threshold_secs = 60;
+        let mut st = fresh_state(&cfg, 1000);
+        st.countdown_secs = 60;
+        let mut m = passing_metrics(1000);
+        m.idle_secs = 120;
+        let d = evaluate(&cfg, &m, &mut st);
+        assert_eq!(d.limit_from, LimitFrom::Profile);
+        let mut m = passing_metrics(1001);
+        m.idle_secs = 121;
+        m.on_battery = true;
+        let d = evaluate(&cfg, &m, &mut st);
+        assert!(!d.trigger_sleep && d.trigger_grace_banner);
+        assert!(
+            d.countdown_secs >= cfg.grace_period_secs - 1,
+            "{}",
+            d.countdown_secs
+        );
+    }
+
+    #[test]
+    fn an_almost_empty_battery_lets_people_save_their_work() {
+        let cfg = base_config();
+        let mut st = fresh_state(&cfg, 1000);
+        let mut m = passing_metrics(1000);
+        m.on_battery = true;
+        m.battery_pct = Some(9);
+        m.idle_secs = 3;
+        assert!(!evaluate(&cfg, &m, &mut st).trigger_sleep);
+        m.now_epoch_secs += 1;
+        m.idle_secs = 100;
+        assert!(evaluate(&cfg, &m, &mut st).trigger_sleep);
+    }
+
+    #[test]
+    fn time_asleep_is_not_time_away() {
+        // Slept for 6 minutes, woken up 2 seconds ago with the power button
+        assert_eq!(idle_since_wake(403, Some(1000), 1002), 2);
+        assert_eq!(idle_since_wake(1, Some(1000), 1100), 1);
+        assert_eq!(idle_since_wake(403, None, 1002), 403);
     }
 
     /// T15: Probe unavailable (NVML missing, no admin for powercfg) -> condition passes cleanly, badge shown.

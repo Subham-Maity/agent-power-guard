@@ -2,34 +2,41 @@
 
 use super::parts::*;
 use super::theme::pal;
-use super::{profile_text, Local};
+use super::{checkup_card, profile_text, Local};
 use crate::*;
 
-fn seconds(ui: &mut egui::Ui, v: &mut u32, range: std::ops::RangeInclusive<u32>) -> bool {
-    ui.add(
-        egui::Slider::new(v, range)
-            .logarithmic(true)
-            .custom_formatter(|v, _| match v as u32 {
-                s if s < 60 => format!("{} s", s),
-                s if s < 3600 && s % 60 == 0 => format!("{} min", s / 60),
-                s if s < 3600 => format!("{} min {} s", s / 60, s % 60),
-                s => format!("{} h {} min", s / 3600, s % 3600 / 60),
-            })
-            // Typing a plain number means minutes.
-            .custom_parser(|t| {
-                let t = t.trim();
-                let number: f64 = t
-                    .trim_end_matches(|c: char| c.is_alphabetic() || c == ' ')
-                    .parse()
-                    .ok()?;
-                Some(if t.ends_with('s') {
-                    number
-                } else {
-                    number * 60.0
+fn seconds(
+    ui: &mut egui::Ui,
+    v: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    normal: u32,
+) -> bool {
+    let moved = ui
+        .add(
+            egui::Slider::new(v, range)
+                .logarithmic(true)
+                .custom_formatter(|v, _| match v as u32 {
+                    s if s < 60 => format!("{} s", s),
+                    s if s < 3600 && s % 60 == 0 => format!("{} min", s / 60),
+                    s if s < 3600 => format!("{} min {} s", s / 60, s % 60),
+                    s => format!("{} h {} min", s / 3600, s % 3600 / 60),
                 })
-            }),
-    )
-    .changed()
+                // Typing a plain number means minutes.
+                .custom_parser(|t| {
+                    let t = t.trim();
+                    let number: f64 = t
+                        .trim_end_matches(|c: char| c.is_alphabetic() || c == ' ')
+                        .parse()
+                        .ok()?;
+                    Some(if t.ends_with('s') {
+                        number
+                    } else {
+                        number * 60.0
+                    })
+                }),
+        )
+        .changed();
+    back_to(ui, v, normal, &checkup::span(normal)) || moved
 }
 
 pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
@@ -40,18 +47,21 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
         "The time is counted from your last key press or mouse move.",
         |ui| {
             if button(ui, "Try it: 15 seconds", Kind::Normal)
-                .on_hover_text("Sets the sleep time to 15 seconds. Choose a profile afterwards.")
+                .on_hover_text(
+                    "Sleeps after 15 seconds, one time. Your own times come back by themselves.",
+                )
                 .clicked()
             {
-                s.apply_profile(PowerMode::Custom);
-                s.config.idle_threshold_secs = 15;
-                s.config_dirty = true;
-                s.set_toast(
-                    "Take your hands off. The PC sleeps in 15 seconds if nothing is running.",
-                );
+                s.try_it();
             }
+            let normal = s.config.timing_is_normal();
+            checkup_card::reset_button(ui, s, local, "timing", normal, |s| {
+                s.config.reset_timing();
+                s.trial_until = None;
+            });
         },
     );
+    checkup_card::on_timing(ui, s);
     card(ui, |ui| {
         card_title(ui, "Profile");
         ui.horizontal(|ui| {
@@ -85,17 +95,24 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
                             .suffix(" min"),
                     )
                     .changed();
+                if c.active_mode == PowerMode::Custom {
+                    own |= back_to(ui, &mut c.monitor_timeout_mins, 2, "2 minutes");
+                }
             });
         }
         setting(ui, "Sleep after", "", |ui| {
-            own |= seconds(ui, &mut c.idle_threshold_secs, 10..=10_800);
+            let normal = match c.active_mode {
+                PowerMode::Custom => 180,
+                _ => c.idle_threshold_secs,
+            };
+            own |= seconds(ui, &mut c.idle_threshold_secs, 10..=10_800, normal);
         });
         setting(
             ui,
             "Warning before sleep",
             "Time to press \"Stay awake\"",
             |ui| {
-                own |= seconds(ui, &mut c.grace_period_secs, 5..=60);
+                own |= seconds(ui, &mut c.grace_period_secs, 5..=60, 30);
             },
         );
         if own {
@@ -117,7 +134,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
             "After waking up by itself",
             "Sleep again if nobody comes",
             |ui| {
-                s.config_dirty |= seconds(ui, &mut s.config.unattended_wake_secs, 30..=300);
+                s.config_dirty |= seconds(ui, &mut s.config.unattended_wake_secs, 30..=300, 120);
             },
         );
     });
@@ -158,18 +175,23 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
             let mut changed = toggle_setting(
                 ui,
                 "Sleep sooner on battery",
-                "",
+                "While the charger is not connected.",
                 &mut c.battery_profile_enabled,
             );
             if c.battery_profile_enabled {
-                setting(ui, "Sleep after", "", |ui| {
-                    changed |= seconds(ui, &mut c.battery_idle_threshold_secs, 10..=1800);
+                let about = if c.battery_idle_threshold_secs >= c.idle_threshold_secs {
+                    "Not shorter than your normal time, so nothing changes on battery."
+                } else {
+                    ""
+                };
+                setting(ui, "Sleep after", about, |ui| {
+                    changed |= seconds(ui, &mut c.battery_idle_threshold_secs, 10..=1800, 180);
                 });
             }
             changed |= toggle_setting(
                 ui,
                 "Sleep when the battery is almost empty",
-                "Even while something is running, so that nothing is lost.",
+                "Even while something is running, so that nothing is lost. Not while you use the PC.",
                 &mut c.low_battery_auto_sleep_enabled,
             );
             if c.low_battery_auto_sleep_enabled {
@@ -180,6 +202,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
                                 .suffix("%"),
                         )
                         .changed();
+                    changed |= back_to(ui, &mut c.low_battery_percent_threshold, 15, "15%");
                 });
             }
             s.config_dirty |= changed;

@@ -450,6 +450,11 @@ pub fn get_info_guide_sections() -> Vec<GuideSection> {
                    Choosing a profile also switches the mode back to Automatic.",
         },
         GuideSection {
+            title: "Plug or battery",
+            body: "The sign at the bottom left and in the tray shows whether the PC is plugged in or runs on battery.\n\
+                   On battery it can sleep sooner than with the charger. You choose the time under \"When to sleep\".",
+        },
+        GuideSection {
             title: "What keeps the PC awake",
             body: "Jobs: known programs that are really working, such as Claude, Node, Cargo, Python, FFmpeg, Ollama, Blender or Premiere. Programs that are only open do not count.\n\
                    Agents: coding tools that report when they start and finish.\n\

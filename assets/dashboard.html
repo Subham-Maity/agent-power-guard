@@ -84,6 +84,7 @@
   <section class="card">
     <div class="big" id="headline">…</div>
     <p class="soft" id="about"></p>
+    <p class="hint" id="power"></p>
     <div class="bar" id="bar" hidden><i></i></div>
     <div id="reasons" style="margin-top:10px"></div>
     <div class="choices" style="margin-top:12px">
@@ -231,6 +232,7 @@ function draw(s) {
   const [title, about] = headline(s);
   $('headline').textContent = title;
   $('about').textContent = about;
+  $('power').textContent = s.battery.has_battery ? s.battery.text : '';
   const counting = s.operational_mode === 'smart_guard' && s.all_conditions_pass && !s.human_present;
   $('bar').hidden = !counting;
   $('bar').firstElementChild.style.width = 100 * s.countdown_secs / Math.max(1, s.countdown_max) + '%';

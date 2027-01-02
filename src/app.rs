@@ -5,6 +5,7 @@
 
 pub mod advisor;
 pub mod agents;
+pub mod checkup;
 pub mod diag;
 pub mod display;
 pub mod evaluator;
@@ -12,6 +13,7 @@ pub mod fade;
 pub mod intent;
 pub mod jobs;
 pub mod pads;
+pub mod power;
 pub mod probes;
 pub mod qr;
 pub mod reports;
@@ -35,11 +37,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::diag::{open_browser_url, DiagSeverity, DiagnosticPhase, DiagnosticSession};
 #[cfg(test)]
 use crate::evaluator::Decision;
-use crate::evaluator::{evaluate, ConditionStatus, EvalConfig, EvaluationState, Metrics};
+use crate::evaluator::{
+    evaluate, ConditionStatus, EvalConfig, EvaluationState, LimitFrom, Metrics,
+};
 use crate::intent::{
     get_info_guide_sections, modern_reason, old_program, BlockerInfo, MediaPromptAction,
-    MicCamSnapshot, OperationalMode, PowerRequestOwner, UserIntent,
+    MicCamSnapshot, OperationalMode, PowerRequestOwner, UserIntent, WakeClassification,
 };
+use crate::power::{get_battery_status, BatteryStatus};
 use crate::signal::SuggestedThresholds;
 use crate::ui::AgentPowerGuardApp;
 use crate::watt_calc::{
@@ -303,6 +308,11 @@ pub struct AppConfig {
     pub ignored_power_owners: String,
     pub protect_monitor_audio: bool,
     pub unattended_wake_secs: u32,
+    /// Suggestions the person does not want to see again
+    pub hidden_tips: Vec<String>,
+    /// Counts up when a better default replaces an old one. Missing in old files, so 0 there.
+    #[serde(default)]
+    pub settings_version: u32,
 }
 
 impl Default for AppConfig {
@@ -384,7 +394,7 @@ impl Default for AppConfig {
             wake_timers: Vec::new(),
 
             battery_profile_enabled: true,
-            battery_idle_threshold_secs: 60,
+            battery_idle_threshold_secs: 180,
             battery_agent_cpu_threshold: 1.0,
             low_battery_auto_sleep_enabled: true,
             low_battery_percent_threshold: 15,
@@ -415,29 +425,81 @@ impl Default for AppConfig {
             ignored_power_owners: String::new(),
             protect_monitor_audio: true,
             unattended_wake_secs: 120,
+            hidden_tips: Vec::new(),
+            settings_version: 1,
         }
     }
 }
 
+/// Settings that are put back together.
+macro_rules! settings_group {
+    ($reset:ident, $same:ident: $($field:ident),+ $(,)?) => {
+        impl AppConfig {
+            pub fn $reset(&mut self) {
+                let normal = Self::default();
+                $(self.$field = normal.$field;)+
+            }
+
+            pub fn $same(&self) -> bool {
+                let normal = Self::default();
+                $(self.$field == normal.$field)&&+
+            }
+        }
+    };
+}
+
+settings_group!(reset_timing, timing_is_normal:
+    active_mode, idle_threshold_secs, monitor_timeout_mins, cond1_idle_enabled,
+    cond8_monitor_timeout_enabled, grace_period_secs, quiet_hours_enabled, quiet_hours_start,
+    quiet_hours_end, quiet_hours_mode, sleep_after_lease, unattended_wake_secs,
+    battery_profile_enabled, battery_idle_threshold_secs, battery_agent_cpu_threshold,
+    low_battery_auto_sleep_enabled, low_battery_percent_threshold,
+);
+
+settings_group!(reset_rules, rules_are_normal:
+    detect_known_jobs, detect_agent_sessions, agent_keywords, agent_cpu_threshold,
+    download_threshold_kbps, download_keywords, pc_cpu_threshold, pc_disk_threshold_kbps,
+    pc_net_threshold_kbps, spike_filter_secs, filter_busy_count, filter_quiet_count,
+    respect_display_requests, cond2_agent_cpu_enabled, cond3_download_enabled,
+    cond4_pc_cpu_enabled, cond5_pc_disk_enabled, cond6_pc_net_enabled,
+    cond7_spike_filter_enabled, cond9_power_requests_enabled, cond11_mic_cam_enabled,
+    disk_noise_processes, nic_allowlist_override, music_limit_mins, video_limit_mins,
+    mic_meeting_apps, mic_creative_apps, lease_idle_mins, lease_auto_expire_enabled,
+    lease_auto_expire_mins, ignored_power_owners, ignored_processes, protect_monitor_audio,
+);
+
 impl AppConfig {
     /// "screen off after 2 minutes, sleep after 3 minutes"
     pub fn timing_text(&self) -> String {
-        let span = |secs: u32| match secs {
-            s if s < 60 => format!("{} seconds", s),
-            60 => "1 minute".to_string(),
-            s if s % 60 == 0 => format!("{} minutes", s / 60),
-            s => format!("{} min {} s", s / 60, s % 60),
-        };
+        self.timing_text_for(self.idle_threshold_secs)
+    }
+
+    /// The same with another time for sleep, for example the one on battery.
+    pub fn timing_text_for(&self, sleep: u32) -> String {
+        use checkup::span;
         let screen = self.monitor_timeout_mins.saturating_mul(60);
-        if !self.cond8_monitor_timeout_enabled || screen >= self.idle_threshold_secs {
-            format!("sleep after {}", span(self.idle_threshold_secs))
+        if !self.cond8_monitor_timeout_enabled || screen >= sleep {
+            format!("sleep after {}", span(sleep))
         } else {
             format!(
                 "screen off after {}, sleep after {}",
                 span(screen),
-                span(self.idle_threshold_secs)
+                span(sleep)
             )
         }
+    }
+
+    /// Takes over a better default, unless the person chose something else. True if changed.
+    fn bring_up_to_date(&mut self) -> bool {
+        if self.settings_version >= 1 {
+            return false;
+        }
+        // One minute on battery was too short for almost everyone
+        if self.battery_idle_threshold_secs == 60 {
+            self.battery_idle_threshold_secs = 180;
+        }
+        self.settings_version = 1;
+        true
     }
 
     pub fn resolved_operational_mode(&self) -> OperationalMode {
@@ -740,6 +802,9 @@ impl AppConfig {
                     sign if sign.is_empty() => Self::default().currency_symbol,
                     sign => sign,
                 };
+                if cfg.bring_up_to_date() {
+                    cfg.save();
+                }
                 return cfg;
             }
         }
@@ -820,26 +885,6 @@ pub fn calculate_last_night_summary(history: &[BlockRecord], now_epoch: u64) -> 
         top_blocker,
         event_count: overnight_records.len(),
     }
-}
-
-pub fn export_block_history_csv(history: &[BlockRecord]) -> String {
-    let mut csv =
-        String::from("Start_Epoch,End_Epoch,Duration_Secs,Primary_Blocker,All_Blockers\n");
-    for r in history {
-        csv.push_str(&format!(
-            "{},{},{},\"{}\",\"{}\"\n",
-            r.start_epoch_secs,
-            r.end_epoch_secs,
-            r.duration_secs,
-            r.primary_blocker.replace('"', "\"\""),
-            r.all_blockers.join("; ").replace('"', "\"\""),
-        ));
-    }
-    csv
-}
-
-pub fn export_block_history_json(history: &[BlockRecord]) -> String {
-    serde_json::to_string_pretty(history).unwrap_or_else(|_| "[]".to_string())
 }
 
 pub fn format_human_duration(secs: u64) -> String {
@@ -1090,90 +1135,6 @@ pub fn check_and_rotate_block_history() {
 // ----------------------------------------------------------------------------
 // Phase 3: Battery Status, Carbon Grid & Scheduling
 // ----------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BatteryStatus {
-    pub has_battery: bool,
-    pub on_ac_power: bool,
-    pub percent: Option<u8>,
-    pub is_charging: bool,
-}
-
-pub fn get_battery_status() -> BatteryStatus {
-    #[cfg(windows)]
-    {
-        unsafe {
-            let mut status: windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS =
-                std::mem::zeroed();
-            if windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut status) != 0 {
-                let has_battery = (status.BatteryFlag & 128) == 0 && status.BatteryFlag != 255;
-                let on_ac = status.ACLineStatus == 1;
-                let pct = if status.BatteryLifePercent <= 100 {
-                    Some(status.BatteryLifePercent)
-                } else {
-                    None
-                };
-                let is_charging = (status.BatteryFlag & 8) != 0;
-                return BatteryStatus {
-                    has_battery,
-                    on_ac_power: on_ac,
-                    percent: pct,
-                    is_charging,
-                };
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if let Ok(type_str) = std::fs::read_to_string(path.join("type")) {
-                    if type_str.trim() == "Battery" {
-                        let capacity = std::fs::read_to_string(path.join("capacity"))
-                            .ok()
-                            .and_then(|s| s.trim().parse::<u8>().ok());
-                        let status_str =
-                            std::fs::read_to_string(path.join("status")).unwrap_or_default();
-                        let is_charging = status_str.trim().eq_ignore_ascii_case("Charging");
-                        let on_ac = !status_str.trim().eq_ignore_ascii_case("Discharging");
-                        return BatteryStatus {
-                            has_battery: true,
-                            on_ac_power: on_ac,
-                            percent: capacity,
-                            is_charging,
-                        };
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = Command::new("pmset").arg("-g").arg("batt").output() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let has_battery = text.contains("InternalBattery");
-            let on_ac = text.contains("AC Power") || !text.contains("Battery Power");
-            let percent = text
-                .split('%')
-                .next()
-                .and_then(|s| s.split_whitespace().last())
-                .and_then(|p| p.parse::<u8>().ok());
-            return BatteryStatus {
-                has_battery,
-                on_ac_power: on_ac,
-                percent,
-                is_charging: text.contains("charging"),
-            };
-        }
-    }
-    BatteryStatus {
-        has_battery: false,
-        on_ac_power: true,
-        percent: None,
-        is_charging: false,
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct CarbonRegion {
@@ -1604,6 +1565,12 @@ pub struct SharedState {
 
     // Phase 3: Battery & Power Status
     pub live_battery_status: BatteryStatus,
+    /// For ten seconds or longer, so that a wobbling plug changes nothing
+    pub on_battery: bool,
+    /// Which setting decides about `countdown_max`
+    pub limit_from: LimitFrom,
+    /// "Try it": until then the PC sleeps after 15 seconds
+    pub trial_until: Option<u64>,
 
     // Phase 4: Active & Top Processes
     pub top_processes: Vec<ProcessCpuInfo>,
@@ -1787,6 +1754,9 @@ impl SharedState {
             uninstall_status_msg: None,
 
             live_battery_status: get_battery_status(),
+            on_battery: false,
+            limit_from: LimitFrom::Profile,
+            trial_until: None,
             top_processes: Vec::new(),
 
             eval_state,
@@ -1851,6 +1821,25 @@ impl SharedState {
         self.toast_message = Some((text.into(), Instant::now()));
     }
 
+    /// The times that apply at this moment: "sleep after 1 minute (shorter at night)"
+    pub fn timing_now(&self) -> String {
+        let times = self.config.timing_text_for(self.countdown_max);
+        match self.limit_from.text() {
+            "" => times,
+            why => format!("{} ({})", times, why),
+        }
+    }
+
+    /// Lets people see it work. The own times come back by themselves.
+    pub fn try_it(&mut self) {
+        self.set_operational_mode(OperationalMode::SmartGuard, None);
+        self.config.stay_awake_until_epoch_secs = None;
+        self.postponed_until = None;
+        self.eval_state.postponed_until_epoch_secs = None;
+        self.trial_until = Some(now_epoch() + TRIAL_SECS);
+        self.set_toast("Take your hands off. The PC sleeps in 15 seconds if nothing is running.");
+    }
+
     pub fn set_operational_mode(&mut self, mode: OperationalMode, duration_hours: Option<u64>) {
         self.config.set_operational_mode(mode);
         self.config.mode_chosen = true;
@@ -1874,6 +1863,7 @@ impl SharedState {
     /// the PC is set to "Always on" looks broken.
     pub fn apply_profile(&mut self, profile: PowerMode) {
         profile.apply_to_config(&mut self.config);
+        self.trial_until = None;
         self.set_operational_mode(OperationalMode::SmartGuard, None);
         self.config.stay_awake_until_epoch_secs = None;
         self.postponed_until = None;
@@ -2878,7 +2868,7 @@ fn handle_http_client(
                 "live_pc_cpu": s.live_pc_cpu_pct,
                 "live_mem": s.live_mem_pct,
                 "human_present": s.human_present,
-                "timing": s.config.timing_text(),
+                "timing": s.timing_now(),
                 "agents_reporting": s.agent_reports.lines(),
                 "live_pc_disk": s.live_pc_disk_kbps,
                 "live_pc_net": s.live_pc_net_kbps,
@@ -2956,6 +2946,7 @@ fn handle_http_client(
                     "on_ac_power": s.live_battery_status.on_ac_power,
                     "percent": s.live_battery_status.percent,
                     "is_charging": s.live_battery_status.is_charging,
+                    "text": s.live_battery_status.text(),
                 },
                 "stay_awake_until": s.config.stay_awake_until_epoch_secs,
                 "top_processes": s.top_processes,
@@ -3910,6 +3901,10 @@ fn handle_cli_command(args: &[String]) {
                     println!("Banner           : {}", v["blocker_banner_text"]);
                     println!("Human Idle       : {}s", v["live_idle_secs"]);
                     println!(
+                        "Power            : {}",
+                        v["battery"]["text"].as_str().unwrap_or("unknown")
+                    );
+                    println!(
                         "Agent CPU        : {:.1}% ({})",
                         v["live_agent_cpu"], v["live_agent_proc"]
                     );
@@ -4030,6 +4025,9 @@ fn handle_cli_command(args: &[String]) {
 // Background Watchdog Engine (1 Hz Polling)
 // ----------------------------------------------------------------------------
 
+/// How long "Try it" lasts if the PC does not sleep.
+const TRIAL_SECS: u64 = 120;
+
 pub fn start_watchdog_thread(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::Context>) {
     std::thread::spawn(move || {
         run_watchdog_loop(state, egui_ctx);
@@ -4065,6 +4063,9 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
     let mut screen_timer: Option<u32> = None;
     let mut screen_off_tries = 0u32;
     let mut last_screen_off = Instant::now();
+    let mut woke_at = 0u64;
+    let mut woken_by_someone = false;
+    let mut battery = power::Steady::default();
     let mut cached_default_nics = probes::query_default_route_nic_names();
     let mut last_nic_refresh = Instant::now();
     let mut last_best_perf_notif = 0u64;
@@ -4094,7 +4095,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
         let input_idle = get_idle_seconds();
         let pad_idle = pads.idle_secs().unwrap_or(u32::MAX);
         let volume_idle = volume_changed.map_or(u32::MAX, |t| t.elapsed().as_secs() as u32);
-        let idle_secs = input_idle.min(pad_idle).min(volume_idle);
+        let mut idle_secs = input_idle.min(pad_idle).min(volume_idle);
         let screen_requested = probes::screen_requested();
 
         sys.refresh_cpu_usage();
@@ -4191,6 +4192,27 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             } else {
                 None
             };
+            if let Some(cls) = wake_cls {
+                woke_at = now_wall;
+                woken_by_someone = cls == WakeClassification::UserInput;
+                s.trial_until = None;
+            } else if !woken_by_someone
+                && now_wall.saturating_sub(woke_at) <= 15
+                && wake_tracker.someone_since(woke_at)
+            {
+                // Windows sometimes tells it a moment later.
+                woken_by_someone = true;
+                s.eval_state.unattended_wake_active = false;
+            }
+            idle_secs = evaluator::idle_since_wake(
+                idle_secs,
+                woken_by_someone.then_some(woke_at),
+                now_wall,
+            );
+
+            let on_battery = battery.see(batt.on_battery(), woke_now);
+            let power_changed = on_battery != s.on_battery;
+            s.on_battery = on_battery;
 
             let split_csv = |raw: &str| -> Vec<String> {
                 raw.split(',')
@@ -4365,7 +4387,13 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                     &s.config.quiet_hours_start,
                     &s.config.quiet_hours_end,
                 );
-            let eval_cfg = s.config.to_eval_config(in_quiet);
+            let mut eval_cfg = s.config.to_eval_config(in_quiet);
+            if s.trial_until.is_some_and(|t| now_wall >= t) {
+                s.trial_until = None;
+            }
+            if s.trial_until.is_some() {
+                eval_cfg.idle_threshold_secs = 15;
+            }
 
             // Sync transient timer handles from UI/API into persistent s.eval_state
             s.eval_state.postponed_until_epoch_secs = s
@@ -4394,7 +4422,7 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 now_epoch_secs: now_wall,
                 local_hour: local_h,
                 local_min: local_m,
-                on_battery: batt.has_battery && !batt.on_ac_power,
+                on_battery,
                 battery_pct: batt.percent,
                 stay_awake_until: s.config.stay_awake_until_epoch_secs,
                 is_laptop: s.detected_specs.is_laptop,
@@ -4457,6 +4485,14 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
             s.intent = decision.intent;
             s.countdown_secs = decision.countdown_secs;
             s.countdown_max = decision.countdown_max;
+            s.limit_from = match decision.limit_from {
+                LimitFrom::Profile if s.trial_until.is_some() => LimitFrom::Trial,
+                other => other,
+            };
+            if power_changed && s.operational_mode == OperationalMode::SmartGuard {
+                let text = format!("{}: {}.", batt.text(), s.timing_now());
+                s.set_toast(text);
+            }
             s.all_conditions_pass = decision.all_conditions_pass;
             s.blocker_banner_text = decision.blocker_banner_text;
             s.structured_blockers = decision.structured_blockers;
@@ -4500,6 +4536,8 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                 && s.config.cond8_monitor_timeout_enabled
                 && !s.monitor_off_triggered_this_idle
                 && idle_secs >= s.config.monitor_timeout_mins.saturating_mul(60)
+                // Whoever has just opened the lid wants to see something
+                && now_wall.saturating_sub(woke_at) >= 30
                 && !trigger_sleep
             {
                 s.monitor_off_triggered_this_idle = true;
@@ -4685,6 +4723,12 @@ pub fn run_watchdog_loop(state: Arc<Mutex<SharedState>>, egui_ctx: Option<egui::
                     disk_kbps: whole_pc_disk_kbps,
                     net_kbps: filtered_pc_net_kbps,
                     woke: decision.detected_wake_classification.map(|c| c.text()),
+                    rule: s.limit_from.text(),
+                    battery: on_battery.then(|| batt.percent.unwrap_or(0)),
+                    dark_after: s
+                        .config
+                        .cond8_monitor_timeout_enabled
+                        .then(|| s.config.monitor_timeout_mins.max(1) as u64 * 60),
                 };
                 let names = (s.config.record_usage && rounds > 3).then_some(&programs);
                 s.story.record(&tick, names);
@@ -7826,21 +7870,6 @@ mod tests {
     }
 
     #[test]
-    fn test_block_history_csv_export() {
-        let history = vec![BlockRecord {
-            start_epoch_secs: 1000,
-            end_epoch_secs: 1060,
-            duration_secs: 60,
-            primary_blocker: "Whole-PC CPU (45%)".to_string(),
-            all_blockers: vec!["Whole-PC CPU (45%)".to_string(), "Network".to_string()],
-            programs: Vec::new(),
-        }];
-        let csv = export_block_history_csv(&history);
-        assert!(csv.contains("Start_Epoch,End_Epoch"));
-        assert!(csv.contains("Whole-PC CPU (45%)"));
-    }
-
-    #[test]
     fn test_notification_event_formatting() {
         let e1 = NotificationEvent::SleepImminent { countdown_secs: 30 };
         assert_eq!(e1.event_name(), "sleep_imminent");
@@ -7939,6 +7968,53 @@ mod tests {
         cfg.carbon_region = "Custom".to_string();
         cfg.custom_carbon_g_kwh = 250.0;
         assert!((get_carbon_factor_kg(&cfg) - 0.250).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_old_battery_time_is_replaced_once() {
+        let mut old: AppConfig =
+            serde_json::from_str(r#"{"battery_idle_threshold_secs": 60}"#).unwrap();
+        assert!(old.bring_up_to_date());
+        assert_eq!(old.battery_idle_threshold_secs, 180);
+        // Chosen in this version, so it stays
+        old.battery_idle_threshold_secs = 60;
+        let mut again: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert!(!again.bring_up_to_date());
+        assert_eq!(again.battery_idle_threshold_secs, 60);
+        let mut own: AppConfig =
+            serde_json::from_str(r#"{"battery_idle_threshold_secs": 90}"#).unwrap();
+        own.bring_up_to_date();
+        assert_eq!(own.battery_idle_threshold_secs, 90);
+    }
+
+    #[test]
+    fn test_reset_keeps_what_is_personal() {
+        let mut c = AppConfig {
+            idle_threshold_secs: 15,
+            detect_known_jobs: false,
+            ignored_apps: vec!["wallpaper64".to_string()],
+            notify_ntfy_url: "https://ntfy.sh/x".to_string(),
+            ..Default::default()
+        };
+        assert!(!c.timing_is_normal() && !c.rules_are_normal());
+        c.reset_timing();
+        c.reset_rules();
+        assert!(c.timing_is_normal() && c.rules_are_normal());
+        assert_eq!(c.ignored_apps.len(), 1);
+        assert!(!c.notify_ntfy_url.is_empty());
+    }
+
+    #[test]
+    fn test_shown_times_are_the_real_ones() {
+        let mut s = SharedState::new(AppConfig::default());
+        assert_eq!(
+            s.timing_now(),
+            "screen off after 2 minutes, sleep after 3 minutes"
+        );
+        s.countdown_max = 60;
+        s.limit_from = LimitFrom::Battery;
+        assert_eq!(s.timing_now(), "sleep after 1 minute (shorter on battery)");
     }
 
     #[test]

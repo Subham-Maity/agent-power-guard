@@ -24,6 +24,10 @@ pub enum UiIcon {
     Cpu,
     Refresh,
     Activity,
+    Plug,
+    /// How full it is, in percent
+    Battery(u8),
+    Close,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32, icon: UiIcon) {
@@ -221,9 +225,49 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color3
             }
         }
         UiIcon::Refresh => {
-            painter.circle_stroke(rect.center(), w * 0.34, st);
-            painter.line_segment([p(0.64, 0.18), p(0.84, 0.26)], st);
-            painter.line_segment([p(0.84, 0.26), p(0.76, 0.44)], st);
+            // An open circle that ends in an arrow, against the clock
+            let at = |degrees: f32| {
+                let a = degrees.to_radians();
+                p(0.52 + 0.34 * a.cos(), 0.54 + 0.34 * a.sin())
+            };
+            let arc: Vec<egui::Pos2> = (0..=14).map(|i| at(210.0 + i as f32 * 20.0)).collect();
+            painter.line(arc, st);
+            painter.line_segment([p(0.18, 0.12), at(210.0)], st);
+            painter.line_segment([p(0.48, 0.38), at(210.0)], st);
+        }
+        UiIcon::Plug => {
+            painter.line_segment([p(0.36, 0.08), p(0.36, 0.32)], st);
+            painter.line_segment([p(0.64, 0.08), p(0.64, 0.32)], st);
+            painter.rect_filled(
+                egui::Rect::from_min_max(p(0.20, 0.32), p(0.80, 0.48)),
+                1.0,
+                color,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(p(0.30, 0.46), p(0.70, 0.66)),
+                2.0,
+                color,
+            );
+            painter.line_segment([p(0.50, 0.64), p(0.50, 0.94)], st);
+        }
+        UiIcon::Battery(percent) => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(p(0.02, 0.26), p(0.86, 0.74)),
+                1.5,
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(0.95, 0.42), p(0.95, 0.58)], st);
+            let full = 0.13 + 0.62 * (percent.min(100) as f32 / 100.0).max(0.08);
+            painter.rect_filled(
+                egui::Rect::from_min_max(p(0.13, 0.38), p(full, 0.62)),
+                0.0,
+                color,
+            );
+        }
+        UiIcon::Close => {
+            painter.line_segment([p(0.26, 0.26), p(0.74, 0.74)], st);
+            painter.line_segment([p(0.74, 0.26), p(0.26, 0.74)], st);
         }
         UiIcon::Activity => {
             let pts = [

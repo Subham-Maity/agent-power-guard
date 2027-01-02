@@ -111,13 +111,7 @@ fn color(t: &Palette, kind: What) -> Color32 {
 }
 
 fn name(kind: What) -> &'static str {
-    match kind {
-        What::Here => "You were here",
-        What::Work => "Awake for a job",
-        What::Wait => "Awake for nothing",
-        What::Sleep => "Asleep",
-        What::Dark => "Screen off",
-    }
+    kind.name()
 }
 
 fn sum(parts: &[Part], kind: What) -> u64 {
@@ -134,13 +128,27 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
         "History",
         "What your PC did, minute by minute, and why it went to sleep.",
         |ui| {
-            if button(ui, "Copy as JSON", Kind::Normal).clicked() {
-                copy_text_reliable(ui.ctx(), &export_block_history_json(&s.block_history));
-                s.set_toast("Copied.");
+            let json = button(ui, "Copy as JSON", Kind::Normal)
+                .on_hover_text("Everything that is shown below, for programs")
+                .clicked();
+            let table = button(ui, "Copy as table", Kind::Normal)
+                .on_hover_text("Everything that is shown below, for a spreadsheet or a chat")
+                .clicked();
+            if !json && !table {
+                return;
             }
-            if button(ui, "Copy as table", Kind::Normal).clicked() {
-                copy_text_reliable(ui.ctx(), &export_block_history_csv(&s.block_history));
-                s.set_toast("Copied.");
+            let shown = local.history.ready.as_ref().map(|(_, r)| Rc::clone(r));
+            match shown.filter(|r| !r.parts.is_empty()) {
+                Some(r) => {
+                    let make = if json {
+                        story::to_json
+                    } else {
+                        story::to_table
+                    };
+                    copy_text_reliable(ui.ctx(), &make(&r.parts, local_offset_secs()));
+                    s.set_toast(format!("Copied {} entries: {}.", r.parts.len(), r.title));
+                }
+                None => s.set_toast("There is nothing to copy for this time."),
             }
         },
     );

@@ -265,6 +265,12 @@ impl WakeEventTracker {
         tracker
     }
 
+    /// The system said that a person woke the PC up.
+    pub fn someone_since(&self, epoch: u64) -> bool {
+        let at = self.last_user_resume_epoch.load(Ordering::Relaxed);
+        at > 0 && at + 2 >= epoch
+    }
+
     pub fn classify_resume(
         &self,
         now_epoch: u64,

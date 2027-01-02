@@ -217,6 +217,16 @@ pub fn setting(ui: &mut Ui, title: &str, about: &str, control: impl FnOnce(&mut 
     control(&mut tools);
 }
 
+/// A small arrow next to a value that was changed. Brings the default back.
+pub fn back_to<T: PartialEq + Copy>(ui: &mut Ui, v: &mut T, normal: T, shown: &str) -> bool {
+    let clicked =
+        *v != normal && icon_only(ui, UiIcon::Refresh, &format!("Back to {}", shown)).clicked();
+    if clicked {
+        *v = normal;
+    }
+    clicked
+}
+
 pub fn toggle_setting(ui: &mut Ui, title: &str, about: &str, on: &mut bool) -> bool {
     let mut changed = false;
     setting(ui, title, about, |ui| {

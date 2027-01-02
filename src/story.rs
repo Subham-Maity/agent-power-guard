@@ -52,6 +52,18 @@ pub enum Kind {
     Dark,
 }
 
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Here => "You were here",
+            Kind::Work => "Awake for a job",
+            Kind::Wait => "Awake for nothing",
+            Kind::Sleep => "Asleep",
+            Kind::Dark => "Screen off",
+        }
+    }
+}
+
 /// A program in a stretch: name, percent of the processor on average, MB read and written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ran(pub String, pub f32, pub f32);
@@ -71,6 +83,36 @@ pub struct Moment {
     pub before: Vec<u8>,
     /// What woke it up again
     pub woke: String,
+    /// Why this time applied, if it was not the one of the profile
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub rule: String,
+    /// Percent of the battery while it was in use, 0 if unknown
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery: Option<u8>,
+}
+
+impl Moment {
+    /// "Not touched for 3 min, set to 3 min (shorter on battery). On battery, 64%."
+    fn about(&self) -> String {
+        let mut text = String::new();
+        if self.limit > 0 && self.idle > 0 {
+            text = format!(
+                "Not touched for {}, set to {}",
+                long(self.idle),
+                long(self.limit)
+            );
+            if !self.rule.is_empty() {
+                text += &format!(" ({})", self.rule);
+            }
+            text += ".";
+        }
+        match self.battery {
+            Some(0) => text += " The battery was in use.",
+            Some(percent) => text += &format!(" The battery was in use, {}% left.", percent),
+            None => {}
+        }
+        text.trim().to_string()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -182,6 +224,10 @@ pub struct Tick<'a> {
     pub disk_kbps: f32,
     pub net_kbps: f32,
     pub woke: Option<&'a str>,
+    pub rule: &'static str,
+    pub battery: Option<u8>,
+    /// Seconds until the app turns the screen off, if it does
+    pub dark_after: Option<u64>,
 }
 
 pub struct Log {
@@ -323,6 +369,8 @@ impl Log {
             cpu: t.cpu,
             disk_kbps: t.disk_kbps,
             net_kbps: t.net_kbps,
+            rule: t.rule.to_string(),
+            battery: t.battery,
             ..Default::default()
         };
         self.last = t.now;
@@ -474,8 +522,13 @@ impl Log {
         match (t.screen_off, self.dark.is_some()) {
             (true, false) => {
                 let why = take(&ASKED_DARK, t.now).unwrap_or_else(|| {
-                    if t.idle >= 30 {
+                    if t.dark_after.is_some_and(|s| t.idle + 5 >= s) {
                         format!("Nobody touched the PC for {}", long(t.idle))
+                    } else if t.idle >= 30 {
+                        format!(
+                            "The system turned it off by its own settings, {} after the last touch",
+                            long(t.idle)
+                        )
                     } else {
                         "Switched off by the system or by someone".to_string()
                     }
@@ -815,12 +868,8 @@ impl Away {
                 }
                 Kind::Sleep => {
                     let mut about = format!("Why: {}.", p.reason());
-                    if let Some(m) = p.moment.as_ref().filter(|m| m.limit > 0 && m.idle > 0) {
-                        about += &format!(
-                            " Not touched for {}, set to {}.",
-                            long(m.idle),
-                            long(m.limit)
-                        );
+                    if let Some(m) = &p.moment {
+                        about = format!("{} {}", about, m.about()).trim().to_string();
                     }
                     steps.push(Step {
                         at: p.from,
@@ -862,6 +911,80 @@ impl Away {
         steps.sort_by_key(|s| s.at);
         steps
     }
+}
+
+// ----------------------------------------------------------------------------- copying it
+
+fn stamp(epoch: u64, zone: i64) -> String {
+    let local = epoch.saturating_add_signed(zone);
+    let (y, m, d) = crate::usage::date(local / DAY);
+    let s = local % DAY;
+    format!(
+        "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+        y,
+        m,
+        d,
+        s / 3600,
+        s % 3600 / 60,
+        s % 60
+    )
+}
+
+/// Everything about a stretch in words.
+fn in_words(p: &Part) -> String {
+    let mut text: Vec<String> = p.why.iter().map(|w| w.0.clone()).collect();
+    if let Some(m) = &p.moment {
+        text.push(m.about());
+        if !m.woke.is_empty() {
+            text.push(format!("Woken by: {}", m.woke));
+        }
+    }
+    text.retain(|t| !t.is_empty());
+    text.join("; ")
+}
+
+/// For a spreadsheet or a chat: one line per stretch.
+pub fn to_table(parts: &[Part], zone: i64) -> String {
+    let mut out = "From\tTo\tHow long\tWhat\tWhy\tBusiest programs\n".to_string();
+    for p in parts {
+        let programs: Vec<String> = p
+            .programs
+            .iter()
+            .take(5)
+            .map(|r| format!("{} {:.1}%", r.0, r.1))
+            .collect();
+        let cells = [
+            stamp(p.from, zone),
+            stamp(p.to, zone),
+            long(p.secs()),
+            p.kind.name().to_string(),
+            in_words(p),
+            programs.join(", "),
+        ];
+        out += &cells.map(|c| c.replace(['\t', '\n', '\r'], " ")).join("\t");
+        out.push('\n');
+    }
+    out
+}
+
+pub fn to_json(parts: &[Part], zone: i64) -> String {
+    let list: Vec<serde_json::Value> = parts
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "from": stamp(p.from, zone),
+                "to": stamp(p.to, zone),
+                "seconds": p.secs(),
+                "what": p.kind.name(),
+                "why": p.why.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(),
+                "programs": p.programs.iter().map(|r| serde_json::json!({
+                    "name": r.0, "processor_percent": r.1, "mb_read_and_written": r.2,
+                })).collect::<Vec<_>>(),
+                "before_sleep": p.moment,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&list).unwrap_or_default()
 }
 
 /// Entries of older versions: why the PC stayed awake, and when it slept.
@@ -1017,6 +1140,40 @@ mod tests {
         let work = parts.iter().find(|p| p.kind == Kind::Work).unwrap();
         assert_eq!(work.programs[0].0, "ffmpeg");
         assert!((work.programs[0].1 - 40.0).abs() < 8.0, "{:?}", work);
+    }
+
+    #[test]
+    fn copies_what_is_shown() {
+        let part = Part {
+            kind: Kind::Sleep,
+            from: 1_798_868_207,
+            to: 1_798_868_492,
+            why: vec![(QUIET.to_string(), 0)],
+            moment: Some(Box::new(Moment {
+                idle: 118,
+                limit: 60,
+                woke: "keyboard".to_string(),
+                rule: "shorter on battery".to_string(),
+                battery: Some(64),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let table = to_table(std::slice::from_ref(&part), 19_800);
+        let line = table.lines().nth(1).unwrap();
+        assert!(line.starts_with("2027-01-02 11:06:47\t"), "{}", line);
+        assert_eq!(line.split('\t').count(), 6);
+        for words in [
+            "Asleep",
+            "set to 1 min (shorter on battery)",
+            "64% left",
+            "keyboard",
+        ] {
+            assert!(line.contains(words), "{}: {}", words, line);
+        }
+        let json: serde_json::Value = serde_json::from_str(&to_json(&[part], 19_800)).unwrap();
+        assert_eq!(json[0]["seconds"], 285);
+        assert_eq!(json[0]["before_sleep"]["battery"], 64);
     }
 
     #[test]

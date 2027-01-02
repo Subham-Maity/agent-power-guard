@@ -1,9 +1,10 @@
 //! What counts as "something is running".
 
 use super::parts::*;
+use super::{checkup_card, Local};
 use crate::*;
 
-fn percent(ui: &mut egui::Ui, title: &str, v: &mut f32, max: f32) -> bool {
+fn percent(ui: &mut egui::Ui, title: &str, v: &mut f32, max: f32, normal: f32) -> bool {
     let mut changed = false;
     setting(ui, title, "", |ui| {
         changed = ui
@@ -13,24 +14,27 @@ fn percent(ui: &mut egui::Ui, title: &str, v: &mut f32, max: f32) -> bool {
                     .fixed_decimals(0),
             )
             .changed();
+        changed |= back_to(ui, v, normal, &format!("{:.0}%", normal));
     });
     changed
 }
 
-fn rate(ui: &mut egui::Ui, title: &str, v: &mut f32, max: f32) -> bool {
+fn rate_text(v: f64) -> String {
+    if v >= 1000.0 {
+        format!("{:.1} MB/s", v / 1024.0)
+    } else {
+        format!("{:.0} KB/s", v)
+    }
+}
+
+fn rate(ui: &mut egui::Ui, title: &str, v: &mut f32, max: f32, normal: f32) -> bool {
     let mut changed = false;
     setting(ui, title, "", |ui| {
         changed = ui
             .add(
                 egui::Slider::new(v, 50.0..=max)
                     .logarithmic(true)
-                    .custom_formatter(|v, _| {
-                        if v >= 1000.0 {
-                            format!("{:.1} MB/s", v / 1024.0)
-                        } else {
-                            format!("{:.0} KB/s", v)
-                        }
-                    })
+                    .custom_formatter(|v, _| rate_text(v))
                     .custom_parser(|t| {
                         let number: f64 = t
                             .trim_end_matches(|c: char| !c.is_ascii_digit())
@@ -45,6 +49,7 @@ fn rate(ui: &mut egui::Ui, title: &str, v: &mut f32, max: f32) -> bool {
                     }),
             )
             .changed();
+        changed |= back_to(ui, v, normal, &rate_text(normal as f64));
     });
     changed
 }
@@ -66,13 +71,17 @@ fn words(ui: &mut egui::Ui, title: &str, about: &str, v: &mut String) -> bool {
     changed
 }
 
-pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
+pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
     title_row(
         ui,
         "What keeps it awake",
         "Each of these delays sleep while you are away. Short bursts are ignored.",
-        |_| {},
+        |ui| {
+            let normal = s.config.rules_are_normal();
+            checkup_card::reset_button(ui, s, local, "rules", normal, |s| s.config.reset_rules());
+        },
     );
+    let normal = AppConfig::default();
     let mut changed = false;
     let c = &mut s.config;
 
@@ -98,7 +107,13 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
                 "Part of the program name is enough.",
                 &mut c.agent_keywords,
             );
-            changed |= percent(ui, "Working from", &mut c.agent_cpu_threshold, 50.0);
+            changed |= percent(
+                ui,
+                "Working from",
+                &mut c.agent_cpu_threshold,
+                50.0,
+                normal.agent_cpu_threshold,
+            );
         }
     });
 
@@ -111,6 +126,7 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
                 "Downloading from",
                 &mut c.download_threshold_kbps,
                 10_000.0,
+                normal.download_threshold_kbps,
             );
             changed |= words(ui, "Which programs", "", &mut c.download_keywords);
         }
@@ -124,11 +140,23 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
         );
         changed |= toggle_setting(ui, "Busy processor", "", &mut c.cond4_pc_cpu_enabled);
         if c.cond4_pc_cpu_enabled {
-            changed |= percent(ui, "Busy from", &mut c.pc_cpu_threshold, 90.0);
+            changed |= percent(
+                ui,
+                "Busy from",
+                &mut c.pc_cpu_threshold,
+                90.0,
+                normal.pc_cpu_threshold,
+            );
         }
         changed |= toggle_setting(ui, "Busy disk", "", &mut c.cond5_pc_disk_enabled);
         if c.cond5_pc_disk_enabled {
-            changed |= rate(ui, "Busy from", &mut c.pc_disk_threshold_kbps, 100_000.0);
+            changed |= rate(
+                ui,
+                "Busy from",
+                &mut c.pc_disk_threshold_kbps,
+                100_000.0,
+                normal.pc_disk_threshold_kbps,
+            );
         }
         changed |= toggle_setting(
             ui,
@@ -137,7 +165,13 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState) {
             &mut c.cond6_pc_net_enabled,
         );
         if c.cond6_pc_net_enabled {
-            changed |= rate(ui, "Busy from", &mut c.pc_net_threshold_kbps, 10_000.0);
+            changed |= rate(
+                ui,
+                "Busy from",
+                &mut c.pc_net_threshold_kbps,
+                10_000.0,
+                normal.pc_net_threshold_kbps,
+            );
         }
         if let Some(q) = s.suggested_thresholds {
             line(ui);

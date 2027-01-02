@@ -2,6 +2,7 @@
 
 mod alerts;
 mod app_page;
+mod checkup_card;
 mod dashboard;
 mod history;
 mod icons;
@@ -68,13 +69,78 @@ struct Tray {
     screen_off: MenuItem,
     sleep: MenuItem,
     exit: MenuItem,
+    /// Plug or battery. Only to read.
+    power: MenuItem,
     tooltip: String,
+    badge: Badge,
 }
 
-fn load_tray_icon() -> Option<tray_icon::Icon> {
+/// The small sign in the corner of the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Badge {
+    Plug,
+    /// Tenths of the battery, and whether it is almost empty
+    Battery(u8, bool),
+}
+
+impl Badge {
+    fn of(s: &SharedState) -> Self {
+        let b = &s.live_battery_status;
+        if !b.on_battery() {
+            return Badge::Plug;
+        }
+        let percent = b.percent.unwrap_or(50);
+        Badge::Battery(
+            percent.min(100).div_ceil(10),
+            percent <= s.config.low_battery_percent_threshold,
+        )
+    }
+
+    /// Rectangles of (left, top, right, bottom, colour) on a 32 x 32 icon.
+    fn shapes(self) -> Vec<(u32, u32, u32, u32, [u8; 4])> {
+        const BACK: [u8; 4] = [15, 20, 23, 255];
+        const LINE: [u8; 4] = [255, 255, 255, 255];
+        const GREEN: [u8; 4] = [124, 203, 162, 255];
+        const ORANGE: [u8; 4] = [240, 180, 70, 255];
+        const RED: [u8; 4] = [240, 90, 75, 255];
+        match self {
+            Badge::Plug => vec![
+                (15, 13, 32, 32, BACK),
+                (19, 14, 21, 19, LINE),
+                (26, 14, 28, 19, LINE),
+                (17, 19, 30, 22, GREEN),
+                (18, 22, 29, 26, GREEN),
+                (20, 26, 27, 28, GREEN),
+                (22, 28, 25, 32, LINE),
+            ],
+            Badge::Battery(tenths, low) => vec![
+                (9, 17, 32, 32, BACK),
+                (10, 18, 29, 31, LINE),
+                (29, 22, 31, 27, LINE),
+                (12, 20, 27, 29, BACK),
+                (
+                    13,
+                    21,
+                    13 + (13 * tenths as u32).div_ceil(10).max(2),
+                    28,
+                    if low { RED } else { ORANGE },
+                ),
+            ],
+        }
+    }
+}
+
+fn load_tray_icon(badge: Badge) -> Option<tray_icon::Icon> {
     let img = image::load_from_memory(include_bytes!("../../assets/icon_32.png")).ok()?;
-    let rgba = img.into_rgba8();
+    let mut rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
+    for (left, top, right, bottom, color) in badge.shapes() {
+        for y in top..bottom.min(h) {
+            for x in left..right.min(w) {
+                rgba.put_pixel(x, y, image::Rgba(color));
+            }
+        }
+    }
     tray_icon::Icon::from_rgba(rgba.into_raw(), w, h).ok()
 }
 
@@ -104,8 +170,11 @@ impl Tray {
         let exit = item("Exit");
         let sep = PredefinedMenuItem::separator;
 
+        let power = MenuItem::new("Plugged in", false, None);
+
         let menu = Menu::new();
         let _ = menu.append(&show);
+        let _ = menu.append(&power);
         let _ = menu.append(&sep());
         for (_, m) in &modes {
             let _ = menu.append(m);
@@ -122,7 +191,7 @@ impl Tray {
         let icon = tray_icon::TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("Agent Power Guard")
-            .with_icon(load_tray_icon()?)
+            .with_icon(load_tray_icon(Badge::Plug)?)
             .build()
             .ok()?;
         Some(Self {
@@ -135,7 +204,9 @@ impl Tray {
             screen_off,
             sleep,
             exit,
+            power,
             tooltip: String::new(),
+            badge: Badge::Plug,
         })
     }
 
@@ -175,8 +246,19 @@ impl Tray {
                 item.set_checked(on);
             }
         }
+        let badge = Badge::of(s);
+        if self.badge != badge {
+            self.badge = badge;
+            if let Some(icon) = load_tray_icon(badge) {
+                let _ = self.icon.set_icon(Some(icon));
+            }
+        }
+        let power = s.live_battery_status.text();
+        if self.power.text() != power {
+            self.power.set_text(&power);
+        }
         // Windows cuts the text off at 128 characters.
-        let text: String = format!("Agent Power Guard\n{}", headline(s))
+        let text: String = format!("Agent Power Guard\n{}\n{}", headline(s), power)
             .chars()
             .take(120)
             .collect();
@@ -474,6 +556,7 @@ impl AgentPowerGuardApp {
                     .truncate(),
             );
             status_dot(ui, color, s.operational_mode.name());
+            checkup_card::power_badge(ui, s, 12.5);
         });
     }
 
@@ -775,18 +858,37 @@ impl eframe::App for AgentPowerGuardApp {
                             Page::History => history::page(ui, s, local),
                             Page::Savings => savings::page(ui, s, local),
                             Page::Timing => timing::page(ui, s, local),
-                            Page::Rules => rules::page(ui, s),
+                            Page::Rules => rules::page(ui, s, local),
                             Page::Ignored => ignored::page(ui, s, local, &self.state),
                             Page::Tools => tools::page(ui, s, local),
                             Page::Remote => remote::page(ui, s, local),
                             Page::Alerts => alerts::page(ui, s),
                             Page::SelfTest => selftest::page(ui, s, &self.state),
-                            Page::App => app_page::page(ui, s, &self.state),
+                            Page::App => app_page::page(ui, s, local, &self.state),
                         }
                         ui.add_space(24.0);
                     });
             });
         let ctx = ui.ctx().clone();
         self.windows(&ctx, s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Badge;
+
+    #[test]
+    fn the_sign_fits_on_the_tray_icon() {
+        let all = (0..=10)
+            .flat_map(|t| [Badge::Battery(t, false), Badge::Battery(t, true)])
+            .chain([Badge::Plug]);
+        for badge in all {
+            for (left, top, right, bottom, _) in badge.shapes() {
+                assert!(left < right && top < bottom, "{:?}", badge);
+                assert!(right <= 32 && bottom <= 32, "{:?}", badge);
+            }
+            assert!(super::load_tray_icon(badge).is_some());
+        }
     }
 }

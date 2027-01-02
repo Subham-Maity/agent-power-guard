@@ -25,8 +25,11 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, local: &mut Local) {
         if button(ui, "Screen off", Kind::Normal).clicked() {
             super::screen_off_soon();
         }
+        ui.add_space(8.0);
+        super::checkup_card::power_badge(ui, s, 13.0);
     });
     now(ui, s);
+    super::checkup_card::on_dashboard(ui, s);
     modes(ui, s);
     super::usb_card::card_on_dashboard(ui, s, &mut local.usb);
     graphs(ui, s);
@@ -65,7 +68,7 @@ fn now(ui: &mut egui::Ui, s: &mut SharedState) {
                 ),
                 None => "The screen and the PC stay on until you choose Automatic.".to_string(),
             },
-            _ if s.human_present => format!("When you leave: {}.", s.config.timing_text()),
+            _ if s.human_present => format!("When you leave: {}.", s.timing_now()),
             _ if s.all_conditions_pass => "Nothing is running and nobody is here.".to_string(),
             _ if s.screen_kept_on => "The screen and the PC stay on until this ends.".to_string(),
             _ => "The screen may turn off. The PC stays awake until this ends.".to_string(),

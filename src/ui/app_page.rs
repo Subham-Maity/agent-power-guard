@@ -2,9 +2,15 @@
 
 use super::parts::*;
 use super::theme::pal;
+use super::{checkup_card, Local};
 use crate::*;
 
-pub fn page(ui: &mut egui::Ui, s: &mut SharedState, state: &Arc<Mutex<SharedState>>) {
+pub fn page(
+    ui: &mut egui::Ui,
+    s: &mut SharedState,
+    local: &mut Local,
+    state: &Arc<Mutex<SharedState>>,
+) {
     let t = pal(ui);
     let version = env!("CARGO_PKG_VERSION");
     title_row(
@@ -32,6 +38,43 @@ pub fn page(ui: &mut egui::Ui, s: &mut SharedState, state: &Arc<Mutex<SharedStat
                 }
             }
         });
+    });
+
+    card(ui, |ui| {
+        card_title(ui, "If something is not right");
+        setting(
+            ui,
+            "Start fresh",
+            "All times and rules go back to their default. Your ignored programs, connected tools, notifications and history stay.",
+            |ui| {
+                let normal = s.config.timing_is_normal() && s.config.rules_are_normal();
+                checkup_card::reset_button(ui, s, local, "all", normal, |s| {
+                    s.config.reset_timing();
+                    s.config.reset_rules();
+                    s.config.hidden_tips.clear();
+                    s.apply_profile(PowerMode::Balanced);
+                });
+            },
+        );
+        setting(
+            ui,
+            "Report for someone who helps you",
+            "Your settings and what happened in the last 24 hours, with the names of programs. No keys and no addresses. Nothing is sent, it is only copied.",
+            |ui| {
+                if button(ui, "Copy a report", Kind::Normal).clicked() {
+                    let now = now_epoch();
+                    let parts = s.story.between(now.saturating_sub(86_400), now + 1);
+                    let text = checkup::report(
+                        &s.config,
+                        &s.live_battery_status.text(),
+                        &s.timing_now(),
+                        &story::to_table(&parts, local_offset_secs()),
+                    );
+                    copy_text_reliable(ui.ctx(), &text);
+                    s.set_toast("Copied. Paste it into a chat or an issue.");
+                }
+            },
+        );
     });
 
     card(ui, |ui| {
