@@ -180,6 +180,77 @@ CLICKS = {
 }
 
 
+def calculator(env, folder, picture):
+    """Copying and pasting in the watt calculator, as another program sees it."""
+    def do(*args):
+        subprocess.run(["xdotool", *map(str, args)], check=False, env=env)
+        time.sleep(0.2)
+
+    click = lambda x, y: do("mousemove", x, y, "click", 1)
+    save = lambda what: subprocess.run([*picture, "-crop", "1120x760+0+0", "+repage", str(OUT / f"watts-{what}.png")], check=False, env=env)
+    put = lambda text: subprocess.run(["xclip", "-selection", "clipboard"], input=text, text=True, env=env)
+    get = lambda: subprocess.run(["xclip", "-selection", "clipboard", "-o"], capture_output=True, text=True, env=env, timeout=10).stdout
+
+    def whole():
+        time.sleep(0.5)
+        text = get()
+        return text.startswith("Estimate accurate") and "Reply ONLY" in text and text.endswith("}")
+
+    def row(y):
+        for x in range(520, 930, 40):
+            click(x, y)
+
+    do("search", "--name", "Power Guard", "windowfocus")
+    click(998, 35)
+    time.sleep(1)
+    click(560, 332)
+    time.sleep(12)
+    save("found")
+    # Left of everything else that can be scrolled
+    do("mousemove", 173, 400, "click", "--repeat", 80, "--delay", 20, 5)
+    time.sleep(1)
+    save("end")
+    # The heights depend on the fonts and on what was found, so a few are tried
+    problems = []
+    put("something else")
+    for y in range(350, 510, 30):
+        click(400, y)
+        do("key", "ctrl+a")
+        do("key", "ctrl+c")
+        if whole():
+            break
+    else:
+        problems.append(f"Ctrl+C copied only {get()[-60:]!r}")
+    save("copied")
+    put("something else")
+    for y in range(255, 350, 14):
+        row(y)
+        if whole():
+            break
+    else:
+        problems.append(f"the button copied only {get()[-60:]!r}")
+    (OUT / "watts-prompt.txt").write_text(get())
+    put('Here it is: {"active_watts": 77, "monitor_watts": 11, "sleep_watts": 2}')
+    for y in (700, 680, 660):
+        click(400, y)
+        do("key", "ctrl+a")
+        do("key", "ctrl+v")
+    save("pasted")
+    # So that only Ctrl+V can have brought it in
+    put("something else")
+    used = lambda: json.loads((folder / "config.json").read_text())["active_watts"]
+    for y in range(540, 620, 14):
+        for x in (780, 820, 860, 900):
+            click(x, y)
+        time.sleep(1.5)
+        if used() == 77:
+            break
+    else:
+        problems.append(f"the pasted answer was not used, still {used()}")
+    save("applied")
+    return "watts: " + ", ".join(problems) if problems else None
+
+
 def ask(folder, port, path):
     key = (folder / "api_token.txt").read_text().strip()
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers={"X-APG-Token": key})
@@ -216,6 +287,11 @@ def shoot(job):
         time.sleep(secs)
         picture = ["import", "-window", "root"]
         subprocess.run([*picture, "-crop", "1120x760+0+0", "+repage", str(OUT / f"{name}.png")], check=False, env=env)
+        if name == "watts":
+            problem = calculator(env, folder, picture)
+            app.kill()
+            screen.kill()
+            return problem
         # Once more in a tall window, to see the whole page
         subprocess.run(["xdotool", "search", "--name", "Power Guard", "windowsize", "1120", str(tall)], check=False, env=env)
         time.sleep(3)
@@ -344,6 +420,7 @@ jobs += [(p + "-light", p, {"dark_mode": False}, 12, "battery 30") for p in ["da
 short = {"settings_version": 1, "battery_idle_threshold_secs": 60, "run_at_startup": False}
 jobs += [
     ("checkup", "dashboard", short, 12, "battery 64"),
+    ("watts", "savings", {"dark_mode": True}, 12, "plug 82"),
     ("checkup-timing", "timing", short | {"active_mode": "Custom", "idle_threshold_secs": 90, "monitor_timeout_mins": 5}, 12, "battery 64"),
 ]
 with ThreadPoolExecutor(6) as pool:
